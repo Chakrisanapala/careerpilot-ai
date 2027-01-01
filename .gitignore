@@ -1,0 +1,94 @@
+# ==============================================================================
+# CareerPilot AI — Comprehensive .gitignore
+# Protects credentials, OAuth tokens, databases, resumes, and build artifacts.
+# ==============================================================================
+
+# Environment & Secrets (NEVER commit real credentials)
+.env
+.env.*
+*.env
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+client_secret*.json
+credentials*.json
+service_account*.json
+token*.json
+gmail_token*
+oauth_tokens*
+secrets/
+
+# Personal candidate documents & runtime data
+*.pdf
+*.docx
+!docs/**/*.pdf
+!docs/**/*.docx
+data/db/*
+!data/db/.gitkeep
+data/resumes/*
+!data/resumes/.gitkeep
+data/datasets/*
+!data/datasets/.gitkeep
+data/models/*
+!data/models/.gitkeep
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.joblib
+*.pkl
+*.csv
+!docs/**/*.csv
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+backend/.venv/
+.venv/
+venv/
+ENV/
+
+# Node / Frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/dist-ssr/
+frontend/coverage/
+frontend/.vite/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Logs, caches & temporary files
+logs/
+*.log
+*.tmp
+*.bak
+*.swp
+tmp/
+temp/
+scratch/
+
+# IDE & OS metadata
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+ehthumbs.db

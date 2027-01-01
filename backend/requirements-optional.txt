@@ -1,0 +1,13 @@
+# Optional ML & browser packages (CPU-friendly on Windows 11 / 16 GB RAM).
+# Install only if you want neural semantic embeddings, transformer classification,
+# or Playwright rendering for permitted dynamic career pages.
+#
+# Recommended CPU-only PyTorch install first:
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+# Then:
+#   pip install -r backend/requirements-optional.txt
+#   playwright install chromium
+
+sentence-transformers>=3.2.0,<5.0.0
+transformers>=4.46.0,<5.0.0
+playwright>=1.48.0,<2.0.0
