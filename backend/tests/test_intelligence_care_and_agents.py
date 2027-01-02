@@ -279,11 +279,15 @@ def test_mock_gmail_transport_success_and_failure_tracking(client, db_session, t
     from app.config import get_settings
 
     get_settings.cache_clear()
+    from app.models.entities import User
+
+    owner = db_session.query(User).filter(User.email == "test-owner@example.com").first()
     resume = save_uploaded_resume(
         db_session,
         filename="cand.docx",
         content=_make_docx_bytes(["Meera Nair", "Skills", "Python, SQL"]),
         title="Cand Resume",
+        owner_user=owner,
     )
     job, _ = upsert_discovered_job(
         db_session,
@@ -298,13 +302,13 @@ def test_mock_gmail_transport_success_and_failure_tracking(client, db_session, t
         auto_verify=True,
         perform_dns=False,
     )
-    app_row = Application(job_id=job.id, resume_id=resume.id, recipient_email="talent@mocksend.example", status="draft_ready")
+    app_row = Application(owner_user_id=owner.id, job_id=job.id, resume_id=resume.id, recipient_email="talent@mocksend.example", status="draft_ready")
     db_session.add(app_row)
     db_session.commit()
 
     from app.models.entities import EmailDraft
 
-    db_session.add(EmailDraft(application_id=app_row.id, job_id=job.id, resume_id=resume.id, recipient_email="talent@mocksend.example", subject="App", body="Body text here", is_active=True))
+    db_session.add(EmailDraft(owner_user_id=owner.id, application_id=app_row.id, job_id=job.id, resume_id=resume.id, recipient_email="talent@mocksend.example", subject="App", body="Body text here", is_active=True))
     app_row.status = "approved"
     app_row.approved_at = datetime.now(timezone.utc)
     db_session.commit()
@@ -315,7 +319,7 @@ def test_mock_gmail_transport_success_and_failure_tracking(client, db_session, t
     assert len(mock_ok.sent_messages) == 1
 
     # Failure transport marks delivery_failed and appears in /gmail/delivery-failures
-    app2 = Application(job_id=job.id, resume_id=resume.id, recipient_email="fail@mocksend.example", status="approved", approved_at=datetime.now(timezone.utc))
+    app2 = Application(owner_user_id=owner.id, job_id=job.id, resume_id=resume.id, recipient_email="fail@mocksend.example", status="approved", approved_at=datetime.now(timezone.utc))
     db_session.add(app2)
     db_session.commit()
     mock_fail = MockGmailTransport(should_fail=True, fail_reason="Simulated 550 bounce")

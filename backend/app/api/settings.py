@@ -11,9 +11,10 @@ from app.integrations.llm_client import LLMClient
 from app.ml.embeddings import get_embedding_engine_status
 from app.ml.train_fraud_model import get_dataset_and_model_status
 from app.ml.transformer_classifier import get_transformer_status
-from app.models.entities import AppSetting
+from app.models.entities import AppSetting, User
 from app.models.schemas import SettingUpdateRequest
 from app.security import is_encryption_key_persistent
+from app.services.auth_service import get_current_user
 from app.services.job_discovery import get_all_connectors
 from app.services.preferences import get_effective_preferences
 from app.services.scheduler import get_scheduler_status
@@ -37,7 +38,7 @@ ALLOWED_USER_SETTINGS = {
 
 
 @router.get("")
-def get_app_settings(db: Session = Depends(get_db)) -> dict[str, Any]:
+def get_app_settings(_current_user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
     s = get_settings()
     eff = get_effective_preferences(db)
     connectors = get_all_connectors()
@@ -82,7 +83,7 @@ def get_app_settings(db: Session = Depends(get_db)) -> dict[str, Any]:
 
 
 @router.put("")
-def update_app_settings(payload: SettingUpdateRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+def update_app_settings(payload: SettingUpdateRequest, _current_user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
     updated: dict[str, Any] = {}
     for key, val in payload.values.items():
         if key not in ALLOWED_USER_SETTINGS:

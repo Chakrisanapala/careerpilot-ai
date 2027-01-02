@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Optional
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -17,10 +17,14 @@ from app.models.entities import (
     RecruitmentContact,
     Resume,
     SendLog,
+    User,
+    UserJobMatch,
+    UserSavedJob,
 )
+from app.services.auth_service import get_active_resume_for_user
 
 
-def get_dashboard_summary(db: Session) -> dict[str, Any]:
+def get_dashboard_summary(db: Session, user: Optional[User] = None) -> dict[str, Any]:
     live_jobs = db.query(Job).filter(Job.is_test_fixture.is_(False))
     total_jobs = live_jobs.count()
     active_jobs = live_jobs.filter(Job.is_active.is_(True)).count()
@@ -36,16 +40,31 @@ def get_dashboard_summary(db: Session) -> dict[str, Any]:
     suspicious_jobs = int(class_counts.get("suspicious", 0) + class_counts.get("high_risk", 0))
     unverified_jobs = int(class_counts.get("unverified", 0) + class_counts.get("needs_manual_verification", 0))
 
-    resumes_count = db.query(Resume).filter(Resume.is_test_fixture.is_(False)).count()
-    apps_base = db.query(Application).filter(Application.is_test_fixture.is_(False))
+    if user:
+        resumes_count = db.query(Resume).filter(Resume.owner_user_id == user.id, Resume.is_active.is_(True), Resume.is_test_fixture.is_(False)).count()
+        apps_base = db.query(Application).filter(Application.owner_user_id == user.id, Application.is_test_fixture.is_(False))
+        recent_runs = db.query(DiscoveryRun).filter(DiscoveryRun.owner_user_id == user.id).order_by(DiscoveryRun.started_at.desc()).limit(5).all()
+        active_res = get_active_resume_for_user(db, user)
+        matched_count = (
+            db.query(UserJobMatch)
+            .filter(UserJobMatch.user_id == user.id, UserJobMatch.resume_id == active_res.id, UserJobMatch.is_relevant.is_(True))
+            .count()
+            if active_res
+            else 0
+        )
+        saved_count = db.query(UserSavedJob).filter(UserSavedJob.user_id == user.id).count()
+        sent_count = apps_base.filter(Application.status == "sent", Application.is_dry_run.is_(False)).count()
+    else:
+        resumes_count = db.query(Resume).filter(Resume.is_test_fixture.is_(False)).count()
+        apps_base = db.query(Application).filter(Application.is_test_fixture.is_(False))
+        recent_runs = db.query(DiscoveryRun).order_by(DiscoveryRun.started_at.desc()).limit(5).all()
+        matched_count = total_jobs
+        saved_count = 0
+        sent_count = apps_base.filter(Application.status == "sent", Application.is_dry_run.is_(False)).count()
+
     total_apps = apps_base.count()
     approved_queue = apps_base.filter(Application.status == "approved").count()
     draft_ready = apps_base.filter(Application.status == "draft_ready").count()
-    sent_count = apps_base.filter(Application.status == "sent").count()
-
-    recent_runs = (
-        db.query(DiscoveryRun).order_by(DiscoveryRun.started_at.desc()).limit(5).all()
-    )
     recent_jobs = (
         live_jobs.order_by(Job.discovered_at.desc()).limit(8).all()
     )
@@ -71,6 +90,9 @@ def get_dashboard_summary(db: Session) -> dict[str, Any]:
     return {
         "kpis": {
             "total_jobs": total_jobs,
+            "total_external_jobs": total_jobs,
+            "matched_jobs": matched_count,
+            "saved_jobs": saved_count,
             "active_jobs": active_jobs,
             "verified_jobs": verified_jobs,
             "suspicious_and_high_risk": suspicious_jobs,
@@ -105,7 +127,7 @@ def get_dashboard_summary(db: Session) -> dict[str, Any]:
     }
 
 
-def get_full_analytics(db: Session) -> dict[str, Any]:
+def get_full_analytics(db: Session, user: Optional[User] = None) -> dict[str, Any]:
     live_jobs = db.query(Job).filter(Job.is_test_fixture.is_(False))
 
     by_domain = [
@@ -147,12 +169,10 @@ def get_full_analytics(db: Session) -> dict[str, Any]:
         .all()
     ]
 
-    app_counts = dict(
-        db.query(Application.status, func.count(Application.id))
-        .filter(Application.is_test_fixture.is_(False))
-        .group_by(Application.status)
-        .all()
-    )
+    app_q = db.query(Application.status, func.count(Application.id)).filter(Application.is_test_fixture.is_(False))
+    if user:
+        app_q = app_q.filter(Application.owner_user_id == user.id)
+    app_counts = dict(app_q.group_by(Application.status).all())
     funnel = [{"status": s, "count": int(app_counts.get(s, 0))} for s in APPLICATION_STATUSES]
 
     email_ver_counts = [
@@ -165,21 +185,32 @@ def get_full_analytics(db: Session) -> dict[str, Any]:
         .all()
     ]
 
-    send_counts = [
-        {"status": st, "count": int(cnt)}
-        for st, cnt in db.query(SendLog.status, func.count(SendLog.id))
-        .group_by(SendLog.status)
-        .all()
-    ]
+    send_q = db.query(SendLog.status, func.count(SendLog.id))
+    if user:
+        send_q = send_q.filter(SendLog.owner_user_id == user.id)
+    send_counts = [{"status": st, "count": int(cnt)} for st, cnt in send_q.group_by(SendLog.status).all()]
 
-    # Match score histogram
-    match_scores = [
-        float(m[0])
-        for m in db.query(JobResumeMatch.overall_score)
-        .join(Job, Job.id == JobResumeMatch.job_id)
-        .filter(Job.is_test_fixture.is_(False), JobResumeMatch.is_recommended.is_(True))
-        .all()
-    ]
+    # Match score histogram scoped to active user when authenticated
+    if user:
+        ar = get_active_resume_for_user(db, user)
+        match_scores = (
+            [
+                float(m[0])
+                for m in db.query(UserJobMatch.overall_score)
+                .filter(UserJobMatch.user_id == user.id, UserJobMatch.resume_id == ar.id)
+                .all()
+            ]
+            if ar
+            else []
+        )
+    else:
+        match_scores = [
+            float(m[0])
+            for m in db.query(JobResumeMatch.overall_score)
+            .join(Job, Job.id == JobResumeMatch.job_id)
+            .filter(Job.is_test_fixture.is_(False), JobResumeMatch.is_recommended.is_(True))
+            .all()
+        ]
     buckets = {"0-39": 0, "40-59": 0, "60-79": 0, "80-100": 0}
     for s in match_scores:
         if s < 40:

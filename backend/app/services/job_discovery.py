@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.integrations.adzuna import AdzunaConnector
 from app.integrations.arbeitnow import ArbeitnowConnector
+from app.integrations.ashby import AshbyConnector
 from app.integrations.base import DiscoveredJobPayload, JobSourceConnector, PoliteHttpClient, SourceFetchResult
 from app.integrations.company_careers import CompanyCareersConnector
 from app.integrations.greenhouse import GreenhouseConnector
@@ -31,6 +32,7 @@ from app.utils import (
     canonicalize_url,
     classify_location_scope,
     compute_job_dedup_hash,
+    detect_experience_level,
     extract_skills,
     infer_domain,
     infer_is_paid,
@@ -49,6 +51,7 @@ def get_all_connectors() -> dict[str, JobSourceConnector]:
         RemoteOKConnector(),
         GreenhouseConnector(),
         LeverConnector(),
+        AshbyConnector(),
         CompanyCareersConnector(),
         AdzunaConnector(),
         JSearchConnector(),
@@ -126,6 +129,8 @@ def upsert_discovered_job(
     clean_desc, flagged, _matched = sanitize_untrusted_text(payload.description_text, max_len=16000)
     work_mode = payload.work_mode or infer_work_mode(payload.location, payload.title, clean_desc)
     loc_scope = classify_location_scope(payload.location, clean_desc, work_mode)
+    j_type = payload.job_type or infer_job_type(payload.title, clean_desc)
+    exp_lvl, is_sr = detect_experience_level(payload.title, clean_desc, j_type)
     job = Job(
         dedup_hash=dedup_hash,
         source_name=payload.source_name,
@@ -136,10 +141,12 @@ def upsert_discovered_job(
         title=payload.title[:280],
         company=payload.company[:220],
         domain=(payload.domain or infer_domain(payload.title, clean_desc, payload.skills))[:120],
-        job_type=payload.job_type or infer_job_type(payload.title, clean_desc),
+        job_type=j_type,
         work_mode=work_mode,
         location=(payload.location or "Not specified")[:220],
         location_scope=loc_scope,
+        experience_level=exp_lvl,
+        is_senior_role=is_sr,
         is_paid=payload.is_paid if payload.is_paid is not None else infer_is_paid(payload.salary_text, clean_desc),
         salary_text=payload.salary_text[:180] if payload.salary_text else None,
         salary_min=payload.salary_min,
@@ -193,6 +200,7 @@ async def run_discovery(
     auto_verify: bool = True,
     progress_state: Optional[DiscoveryProgressState] = None,
     existing_run_id: Optional[int] = None,
+    owner_user_id: Optional[int] = None,
 ) -> dict[str, Any]:
     """Execute bounded parallel async discovery with saved DB preferences, progress, and cancel support."""
     settings = get_settings()
@@ -214,6 +222,7 @@ async def run_discovery(
         run = None
     if not run:
         run = DiscoveryRun(
+            owner_user_id=owner_user_id,
             query=query,
             filters_json=safe_json_dumps({
                 "location": eff_location,
@@ -317,6 +326,17 @@ async def run_discovery(
     run.error_summary = "; ".join(errors[:10]) if errors else None
     run.finished_at = utcnow()
     db.commit()
+
+    if owner_user_id is not None:
+        try:
+            from app.models.entities import User
+            from app.services.matching import recompute_user_matches
+
+            u = db.query(User).filter(User.id == owner_user_id).first()
+            if u:
+                recompute_user_matches(db, u)
+        except Exception as exc:
+            logger.warning("Post-discovery match recompute failed: %s", exc)
 
     state.status = final_status
     state.error_summary = run.error_summary

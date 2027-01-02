@@ -130,8 +130,22 @@ COMMON_SKILLS = [
     "communication", "project management", "agile", "scrum", "jira", "salesforce", "tally", "sap",
     "flutter", "react native", "kotlin", "swift", "android", "ios",
     "selenium", "cypress", "playwright", "pytest", "junit",
-    "autocad", "solidworks", "matlab", "verilog", "embedded c",
+    "autocad", "solidworks", "catia", "ansys", "revit", "gd&t", "cnc", "matlab", "simulink",
+    "verilog", "vhdl", "embedded c", "pcb", "arduino", "stm32",
+    "matplotlib", "seaborn", "plotly", "scipy", "statsmodels", "looker", "dbt", "snowflake", "bigquery",
+    "redux", "vite", "webpack", "sass", "bootstrap", "jquery", "rest", "api", "microservices",
+    "digital marketing", "google ads", "meta ads", "financial modeling", "quickbooks", "audit",
+    "hvac", "thermodynamics", "fluid mechanics", "cad", "cam", "fea", "cfd",
 ]
+
+SENIOR_TITLE_RE = re.compile(
+    r"\b(senior|sr\.?|staff|principal|director|vp|vice\s+president|head\s+of|chief|cto|ceo|cfo|"
+    r"architect|engineering\s+manager|senior\s+manager|group\s+manager|team\s+lead|tech\s+lead|"
+    r"distinguished|fellow|executive|evp|svp|iii|iv|l6|l7|l8)\b",
+    re.IGNORECASE,
+)
+
+SENIOR_EXP_RE = re.compile(r"\b([4-9]|1\d)\s*\+?\s*(?:years?|yrs?)\b", re.IGNORECASE)
 
 
 def safe_json_loads(raw: Optional[str], default: Any) -> Any:
@@ -221,17 +235,45 @@ def infer_domain(title: str, description: str = "", tags: list[str] | None = Non
     return "General"
 
 
+def detect_experience_level(title: str, description: str = "", raw_type: str = "") -> tuple[str, bool]:
+    """Return (experience_level, is_senior_role) strictly from listing evidence."""
+    t_low = (title or "").strip().lower()
+    raw_low = (raw_type or "").lower()
+    desc_head = (description or "")[:900].lower()
+
+    if re.search(r"\b(intern|internship|co-?op|apprentice|student\s+trainee)\b", t_low) or "intern" in raw_low:
+        return "internship", False
+    if SENIOR_TITLE_RE.search(title or ""):
+        return "senior", True
+    if re.search(r"\b(lead|manager)\b", t_low) and not re.search(r"\b(trainee|intern|junior|assistant|associate|coordinator)\b", t_low):
+        # Distinguish "Lead Generation" or "Account Manager" slightly less harshly: check years
+        if SENIOR_EXP_RE.search(desc_head):
+            return "senior", True
+        return "mid_senior", True
+    if SENIOR_EXP_RE.search(desc_head):
+        return "senior", True
+    if re.search(r"\b(fresher|entry[\s-]level|new\s+grad|graduate|junior|jr\.?|trainee|0[\s-]1\s*yr|0[\s-]2\s*yr)\b", f"{t_low} {desc_head}"):
+        return "fresher", False
+    if re.search(r"\b(2|3)\s*\+?\s*(?:years?|yrs?)\b", desc_head):
+        return "mid", False
+    return "unspecified", False
+
+
 def infer_job_type(title: str, description: str = "", raw_type: str = "") -> str:
-    combined = f"{title} {raw_type} {(description or '')[:600]}".lower()
-    if any(w in combined for w in ("intern", "internship", "trainee", "apprentice", "co-op")):
+    title_low = (title or "").lower()
+    raw_low = (raw_type or "").lower()
+    # Guard strictly against false positives like "internal" or "international"
+    if re.search(r"\b(intern|internship|trainee|apprentice|co-?op)\b", f"{title_low} {raw_low}"):
         return "internship"
-    if any(w in combined for w in ("fresher", "entry level", "entry-level", "new grad", "graduate", "junior", "0-1 year", "0-2 year")):
+    if re.search(r"\b(fresher|entry[\s-]level|new\s+grad|graduate\s+engineer|junior|jr\.?|0[\s-]1\s*year|0[\s-]2\s*year)\b", f"{title_low} {(description or '')[:400].lower()}"):
         return "fresher"
-    if "contract" in combined or "freelance" in combined:
+    if re.search(r"\b(part[\s-]time)\b", f"{title_low} {raw_low}"):
+        return "part_time"
+    if re.search(r"\b(contract|freelance|consultant)\b", f"{title_low} {raw_low}"):
         return "contract"
-    if raw_type and "full" in raw_type.lower():
+    if raw_low and "full" in raw_low:
         return "full_time"
-    return "unknown"
+    return "full_time" if title_low else "unknown"
 
 
 def infer_work_mode(location: str, title: str = "", description: str = "", remote_hint: bool | None = None) -> str:

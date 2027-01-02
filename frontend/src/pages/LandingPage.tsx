@@ -54,8 +54,8 @@ export const LandingPage: React.FC = () => {
             >
               {theme === "dark" ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
-            <Link to="/overview" className="btn-ghost hidden sm:inline-flex">Sign in</Link>
-            <Link to="/onboarding" className="btn-primary btn-sm">Get started</Link>
+            <Link to="/signin" className="btn-ghost hidden sm:inline-flex">Sign in</Link>
+            <Link to="/signup" className="btn-primary btn-sm">Get started</Link>
           </div>
         </div>
       </header>
@@ -76,7 +76,7 @@ export const LandingPage: React.FC = () => {
             Find relevant opportunities, verify recruiters and prepare personalized applications from one calm, intelligent workspace.
           </p>
           <div className="flex flex-wrap justify-center gap-2.5 pt-2">
-            <Link to="/discover" className="btn-primary">
+            <Link to="/signup" className="btn-primary">
               Find opportunities <ArrowRight className="w-4 h-4" />
             </Link>
             <a href="#workflow" className="btn-secondary">Explore how it works</a>

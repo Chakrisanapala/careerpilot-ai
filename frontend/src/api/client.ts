@@ -10,11 +10,29 @@ import type {
 } from "../types";
 
 const BASE = "/api/v1";
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+let _csrfToken: string | null = null;
+
+export function setCsrfToken(token: string | null): void {
+  _csrfToken = token;
+}
+
+function readCsrfCookie(): string | null {
+  if (_csrfToken) return _csrfToken;
+  if (typeof document === "undefined") return null;
+  const m = document.cookie.match(/(?:^|;\s*)cp_csrf=([^;]+)/);
+  return m ? decodeURIComponent(m[1]) : null;
+}
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
+  const method = (options?.method || "GET").toUpperCase();
+  const csrf = !SAFE_METHODS.has(method) ? readCsrfCookie() : null;
   const res = await fetch(`${BASE}${path}`, {
+    credentials: "include",
     headers: {
       ...(options?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
+      ...(csrf ? { "X-CSRF-Token": csrf } : {}),
       ...(options?.headers || {}),
     },
     ...options,
@@ -35,6 +53,33 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
 export const api = {
   health: () => request<HealthResponse>("/health"),
 
+  // Authentication & Account Management
+  authConfig: () => request<{ smtp_configured: boolean; google_login_configured: boolean; cookie_secure: boolean; gmail_oauth_note: string }>("/auth/config"),
+  authMe: () => request<{ user: import("../context/AuthContext").AuthUser; profile: Record<string, unknown>; active_resume_id: number | null; csrf_token: string | null }>("/auth/me"),
+  authRegister: (payload: { full_name: string; email: string; password: string; confirm_password: string }) =>
+    request<{ user: import("../context/AuthContext").AuthUser; profile: Record<string, unknown>; csrf_token: string; email_verification_sent: boolean; email_delivery_status: string; email_delivery_note: string }>("/auth/register", { method: "POST", body: JSON.stringify(payload) }),
+  authLogin: (payload: { email: string; password: string; remember_me: boolean }) =>
+    request<{ user: import("../context/AuthContext").AuthUser; profile: Record<string, unknown>; active_resume_id: number | null; csrf_token: string }>("/auth/login", { method: "POST", body: JSON.stringify(payload) }),
+  authLogout: () => request<{ logged_out: boolean }>("/auth/logout", { method: "POST" }),
+  authLogoutAll: () => request<{ logged_out_all: boolean }>("/auth/logout-all", { method: "POST" }),
+  authUpdateProfile: (profile: Record<string, unknown>) =>
+    request<{ user: import("../context/AuthContext").AuthUser; profile: Record<string, unknown> }>("/auth/profile", { method: "PUT", body: JSON.stringify({ profile }) }),
+  authChangePassword: (current_password: string, new_password: string, confirm_password: string) =>
+    request<{ password_updated: boolean }>("/auth/change-password", { method: "POST", body: JSON.stringify({ current_password, new_password, confirm_password }) }),
+  authForgotPassword: (email: string) =>
+    request<{ email_sent: boolean; email_delivery_status: string; message: string }>("/auth/forgot-password", { method: "POST", body: JSON.stringify({ email }) }),
+  authResetPassword: (token: string, new_password: string, confirm_password: string) =>
+    request<{ password_reset: boolean }>("/auth/reset-password", { method: "POST", body: JSON.stringify({ token, new_password, confirm_password }) }),
+  authVerifyEmail: (token: string) =>
+    request<{ email_verified: boolean }>("/auth/verify-email", { method: "POST", body: JSON.stringify({ token }) }),
+  authResendVerification: () =>
+    request<{ email_sent: boolean; email_delivery_status: string; message: string }>("/auth/resend-verification", { method: "POST" }),
+  authSessions: () => request<{ id: number; user_agent: string; ip_address: string; remember_me: boolean; is_current: boolean; created_at: string; last_seen_at: string; expires_at: string }[]>("/auth/sessions"),
+  authRevokeSession: (id: number) => request<{ revoked: number }>(`/auth/sessions/${id}`, { method: "DELETE" }),
+  authExportData: () => request<Record<string, unknown>>("/auth/export-data"),
+  authDeleteAccount: (password: string, confirm_delete: boolean) =>
+    request<{ deleted: boolean }>("/auth/account", { method: "DELETE", body: JSON.stringify({ password, confirm_delete }) }),
+
   dashboard: () =>
     request<{
       kpis: Record<string, number>;
@@ -49,7 +94,7 @@ export const api = {
     Object.entries(params).forEach(([k, v]) => {
       if (v !== undefined && v !== "" && v !== null) qs.set(k, String(v));
     });
-    return request<{ total: number; limit: number; offset: number; items: JobListItem[] }>(`/jobs?${qs.toString()}`);
+    return request<{ total: number; limit: number; offset: number; has_more?: boolean; items: JobListItem[] }>(`/jobs?${qs.toString()}`);
   },
 
   discoverJobs: (payload: Record<string, unknown>) =>
@@ -87,11 +132,14 @@ export const api = {
     request<Record<string, unknown>>("/fraud/train", { method: "POST", body: JSON.stringify(payload) }),
   reevaluateAllFraud: () => request<{ evaluated: number; classifications: Record<string, number> }>("/fraud/reevaluate-all", { method: "POST" }),
 
-  listResumes: () => request<{ engine_status: { active_engine: string; installed: boolean; model_name: string; install_hint: string | null }; items: ResumeItem[] }>("/resumes"),
+  listResumes: () => request<{ engine_status: { active_engine: string; installed: boolean; model_name: string; install_hint: string | null }; active_resume_id: number | null; items: ResumeItem[] }>("/resumes"),
+  previewParseResume: (formData: FormData) => request<{ original_filename: string; file_extension: string; file_size_bytes: number; text_length: number; parsed: Record<string, unknown> }>("/resumes/preview-parse", { method: "POST", body: formData }),
   uploadResume: (formData: FormData) => request<ResumeItem>("/resumes/upload", { method: "POST", body: formData }),
-  updateResume: (id: number, payload: { title?: string; category?: string; is_default?: boolean }) =>
+  replaceResume: (id: number, formData: FormData) => request<ResumeItem>(`/resumes/${id}/replace`, { method: "PUT", body: formData }),
+  activateResume: (id: number) => request<{ resume: ResumeItem; recomputed: Record<string, unknown> }>(`/resumes/${id}/activate`, { method: "POST" }),
+  updateResume: (id: number, payload: Record<string, unknown>) =>
     request<ResumeItem>(`/resumes/${id}`, { method: "PUT", body: JSON.stringify(payload) }),
-  deleteResume: (id: number) => request<{ deleted: number }>(`/resumes/${id}`, { method: "DELETE" }),
+  deleteResume: (id: number) => request<{ deleted: number; archived_for_history?: boolean }>(`/resumes/${id}`, { method: "DELETE" }),
   matchJobResumes: (jobId: number, resumeId?: number) =>
     request<{ job_id: number; matches: ResumeMatch[] }>(`/resumes/match/${jobId}`, {
       method: "POST",
@@ -161,7 +209,7 @@ export const api = {
 
   // Copilot, Opportunity Passport, Proof of Fit, Readiness, Compare, What-If, Assistant & Profile
   nlSearch: (query: string) => request<{ original_query: string; parsed_filters: Record<string, unknown>; notes: string[] }>("/copilot/nl-search", { method: "POST", body: JSON.stringify({ query }) }),
-  careerBrief: () => request<{ metrics: Record<string, number>; summary_lines: string[]; next_action: { label: string; to: string }; funnel: { stage: string; count: number }[]; upcoming_deadlines: { id: number; title: string; company: string; expires_at: string | null }[]; best_opportunities: { id: number; title: string; company: string; location: string; work_mode: string; salary_text: string | null; posted_at: string | null; discovered_at: string; care_score: number | null; care_tier: string | null; source_name: string }[]; generated_at: string }>("/copilot/brief"),
+  careerBrief: () => request<{ metrics: Record<string, number>; last_updated_at?: string | null; summary_lines: string[]; next_action: { label: string; to: string }; funnel: { stage: string; count: number }[]; recent_applications?: { id: number; job_id: number; job_title: string; company: string; status: string; is_dry_run: boolean; updated_at: string }[]; upcoming_deadlines: { id: number; title: string; company: string; expires_at: string | null }[]; active_resume?: { id: number; title: string; original_filename: string; category: string; skills: string[]; updated_at: string | null } | null; best_opportunities: { id: number; title: string; company: string; location: string; work_mode: string; job_type?: string; salary_text: string | null; posted_at: string | null; discovered_at: string; match_score?: number | null; matching_skills?: string[]; missing_skills?: string[]; classification?: string; trust_score?: number | null; care_score: number | null; care_tier: string | null; source_name: string }[]; generated_at: string }>("/copilot/brief"),
   opportunityPassport: (jobId: number) => request<Record<string, unknown>>(`/copilot/passport/${jobId}`),
   proofOfFit: (jobId: number, resumeId?: number) => request<Record<string, unknown>>(`/copilot/proof-of-fit/${jobId}${resumeId ? `?resume_id=${resumeId}` : ""}`),
   readiness: (jobId: number, params: { resume_id?: number; recipient_email?: string; subject?: string; body?: string } = {}) => {

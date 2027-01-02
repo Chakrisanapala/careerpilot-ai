@@ -58,6 +58,7 @@ def ingest_inbox_message(
     gmail_thread_id: Optional[str] = None,
     apply_status_update: bool = True,
     is_test_fixture: bool = False,
+    owner_user_id: Optional[int] = None,
 ) -> InboxMessage:
     existing = db.query(InboxMessage).filter(InboxMessage.gmail_message_id == gmail_message_id).first()
     if existing:
@@ -94,6 +95,7 @@ def ingest_inbox_message(
                 break
 
     msg = InboxMessage(
+        owner_user_id=owner_user_id,
         gmail_message_id=gmail_message_id,
         gmail_thread_id=gmail_thread_id,
         application_id=app_row.id if app_row else None,
@@ -146,12 +148,15 @@ def ingest_inbox_message(
     return msg
 
 
-def sync_smart_inbox_live(db: Session, *, max_messages: int = 20) -> dict[str, Any]:
+def sync_smart_inbox_live(db: Session, *, max_messages: int = 20, owner_user_id: Optional[int] = None) -> dict[str, Any]:
     """Read-only Smart Inbox sync using Gmail API.
 
     Strictly requires separate gmail.readonly scope authorization.
     """
-    acct = db.query(GmailAccount).filter(GmailAccount.is_active.is_(True)).first()
+    q = db.query(GmailAccount).filter(GmailAccount.is_active.is_(True))
+    if owner_user_id is not None:
+        q = q.filter(GmailAccount.owner_user_id == owner_user_id)
+    acct = q.first()
     if not acct:
         return {"status": "configuration_required", "synced": 0, "message": "No Gmail account connected."}
     scopes = safe_json_loads(acct.scopes_json, [])
@@ -194,6 +199,7 @@ def sync_smart_inbox_live(db: Session, *, max_messages: int = 20) -> dict[str, A
                 snippet=full.get("snippet", ""),
                 apply_status_update=True,
                 is_test_fixture=False,
+                owner_user_id=acct.owner_user_id,
             )
             synced += 1
         acct.last_sync_at = utcnow()

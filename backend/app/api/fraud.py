@@ -9,8 +9,9 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.ml.train_fraud_model import get_dataset_and_model_status, train_and_evaluate_emscad
 from app.ml.transformer_classifier import get_transformer_status
-from app.models.entities import Job, MLModelRun
+from app.models.entities import Job, MLModelRun, User
 from app.models.schemas import TrainModelRequest
+from app.services.auth_service import get_current_user
 from app.services.fraud_detection import evaluate_job_fraud
 from app.utils import safe_json_dumps
 
@@ -18,7 +19,7 @@ router = APIRouter(prefix="/fraud", tags=["fraud"])
 
 
 @router.get("/status")
-def fraud_status(db: Session = Depends(get_db)) -> dict[str, Any]:
+def fraud_status(_current_user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
     runs = db.query(MLModelRun).filter(MLModelRun.is_test_fixture.is_(False)).order_by(MLModelRun.trained_at.desc()).limit(10).all()
     return {
         "emscad": get_dataset_and_model_status(),
@@ -43,7 +44,7 @@ def fraud_status(db: Session = Depends(get_db)) -> dict[str, Any]:
 
 
 @router.post("/train")
-def train_fraud_models(req: TrainModelRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+def train_fraud_models(req: TrainModelRequest, _current_user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
     try:
         csv_path = Path(req.dataset_path) if req.dataset_path else None
         report = train_and_evaluate_emscad(
@@ -83,7 +84,7 @@ def train_fraud_models(req: TrainModelRequest, db: Session = Depends(get_db)) ->
 
 
 @router.post("/reevaluate-all")
-def reevaluate_all_jobs(db: Session = Depends(get_db)) -> dict[str, Any]:
+def reevaluate_all_jobs(_current_user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
     jobs = db.query(Job).filter(Job.is_test_fixture.is_(False)).all()
     counts: dict[str, int] = {}
     for j in jobs:

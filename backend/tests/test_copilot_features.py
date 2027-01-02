@@ -37,6 +37,9 @@ def test_passport_proof_readiness_compare_whatif_quality_and_assistant(client, d
     from app.config import get_settings
 
     get_settings.cache_clear()
+    from app.models.entities import User
+
+    owner = db_session.query(User).filter(User.email == "test-owner@example.com").first()
     resume = save_uploaded_resume(
         db_session,
         filename="chak_test.docx",
@@ -52,6 +55,7 @@ def test_passport_proof_readiness_compare_whatif_quality_and_assistant(client, d
         title="Data Resume",
         category="Data & AI",
         is_default=True,
+        owner_user=owner,
     )
 
     j1, _ = upsert_discovered_job(
@@ -87,10 +91,11 @@ def test_passport_proof_readiness_compare_whatif_quality_and_assistant(client, d
     )
     db_session.commit()
 
-    # Brief
+    # Brief strictly separates external jobs (2) from user-relevant matched jobs (1: DataCo, excluding Scam Job)
     brief = client.get("/api/v1/copilot/brief")
     assert brief.status_code == 200
-    assert brief.json()["metrics"]["total_jobs"] == 2
+    assert brief.json()["metrics"]["total_external_jobs"] == 2
+    assert brief.json()["metrics"]["matched_jobs"] == 1
     assert brief.json()["metrics"]["suspicious_blocked"] == 1
 
     # Opportunity Passport

@@ -88,6 +88,10 @@ class Job(Base):
     availability_status: Mapped[str] = mapped_column(String(40), nullable=False, default="unchecked")
     availability_http_status: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
+    # Multi-user & role-level helpers (additive)
+    experience_level: Mapped[str] = mapped_column(String(40), nullable=False, default="unspecified", index=True)
+    is_senior_role: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
+
     prompt_injection_flagged: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     is_test_fixture: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
 
@@ -223,6 +227,9 @@ class Resume(Base):
     __tablename__ = "resumes"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_user_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
+    )
     title: Mapped[str] = mapped_column(String(180), nullable=False)
     category: Mapped[str] = mapped_column(String(80), nullable=False, default="General", index=True)
     original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -230,6 +237,8 @@ class Resume(Base):
     file_extension: Mapped[str] = mapped_column(String(16), nullable=False)
     file_size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
     sha256_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    replaced_from_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
     raw_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
     candidate_name: Mapped[Optional[str]] = mapped_column(String(180), nullable=True)
@@ -238,15 +247,24 @@ class Resume(Base):
     location: Mapped[Optional[str]] = mapped_column(String(180), nullable=True)
     linkedin_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     github_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    portfolio_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    university: Mapped[Optional[str]] = mapped_column(String(240), nullable=True)
+    graduation_year: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    cgpa: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
 
     education_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     skills_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    soft_skills_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     experience_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    internships_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     projects_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     certifications_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     achievements_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    research_papers_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    languages_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
 
     is_default: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     is_test_fixture: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
@@ -289,9 +307,10 @@ class JobResumeMatch(Base):
 class Application(Base):
     __tablename__ = "applications"
     __table_args__ = (
-        UniqueConstraint("job_id", "recipient_email", name="uq_app_job_recipient"),
+        UniqueConstraint("owner_user_id", "job_id", "recipient_email", name="uq_app_user_job_recipient"),
         Index(
-            "uq_app_job_portal_active",
+            "uq_app_user_job_portal_active",
+            "owner_user_id",
             "job_id",
             unique=True,
             sqlite_where=text("application_channel = 'portal'"),
@@ -299,13 +318,18 @@ class Application(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_user_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
+    )
     job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="RESTRICT"), nullable=False, index=True)
     resume_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("resumes.id", ondelete="SET NULL"), nullable=True
     )
+    resume_filename_snapshot: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     recipient_email: Mapped[Optional[str]] = mapped_column(String(254), nullable=True, index=True)
     application_channel: Mapped[str] = mapped_column(String(24), nullable=False, default="email")
     status: Mapped[str] = mapped_column(String(36), nullable=False, default="discovered", index=True)
+    is_dry_run: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
     approved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     approved_by: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
@@ -354,6 +378,9 @@ class EmailDraft(Base):
     __tablename__ = "email_drafts"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_user_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
+    )
     application_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("applications.id", ondelete="CASCADE"), nullable=True, index=True
     )
@@ -380,9 +407,15 @@ class EmailDraft(Base):
 
 class GmailAccount(Base):
     __tablename__ = "gmail_accounts"
+    __table_args__ = (
+        UniqueConstraint("owner_user_id", "email", name="uq_gmail_user_email"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    email: Mapped[str] = mapped_column(String(254), unique=True, nullable=False)
+    owner_user_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    email: Mapped[str] = mapped_column(String(254), nullable=False, index=True)
     scopes_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     reply_tracking_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     encrypted_access_token: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -399,6 +432,10 @@ class SendLog(Base):
     __tablename__ = "send_logs"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_user_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    is_dry_run: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     application_id: Mapped[int] = mapped_column(
         ForeignKey("applications.id", ondelete="CASCADE"), nullable=False, index=True
     )
@@ -424,6 +461,9 @@ class DiscoveryRun(Base):
     __tablename__ = "discovery_runs"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_user_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
+    )
     query: Mapped[str] = mapped_column(String(240), nullable=False, default="")
     filters_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     sources_requested_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
@@ -505,6 +545,9 @@ class CareEvaluation(Base):
     __tablename__ = "care_evaluations"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_user_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
+    )
     job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True)
     resume_id: Mapped[Optional[int]] = mapped_column(ForeignKey("resumes.id", ondelete="SET NULL"), nullable=True)
     is_latest: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
@@ -531,6 +574,9 @@ class InboxMessage(Base):
     __tablename__ = "inbox_messages"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_user_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
+    )
     gmail_message_id: Mapped[str] = mapped_column(String(180), unique=True, nullable=False, index=True)
     gmail_thread_id: Mapped[Optional[str]] = mapped_column(String(180), nullable=True)
     application_id: Mapped[Optional[int]] = mapped_column(
@@ -552,6 +598,9 @@ class InterviewPrep(Base):
     __tablename__ = "interview_preps"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_user_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
+    )
     job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True)
     resume_id: Mapped[Optional[int]] = mapped_column(ForeignKey("resumes.id", ondelete="SET NULL"), nullable=True)
     role_summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
@@ -588,6 +637,9 @@ class OutcomeFeedback(Base):
     __tablename__ = "outcome_feedback"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_user_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
+    )
     application_id: Mapped[int] = mapped_column(
         ForeignKey("applications.id", ondelete="CASCADE"), unique=True, nullable=False, index=True
     )
@@ -596,3 +648,171 @@ class OutcomeFeedback(Base):
     care_components_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     is_test_fixture: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+# ==============================================================================
+# Multi-User Authentication, Workspace Isolation & Personalized Matching Entities
+# ==============================================================================
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    email: Mapped[str] = mapped_column(String(254), unique=True, nullable=False, index=True)
+    full_name: Mapped[str] = mapped_column(String(180), nullable=False)
+    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    is_email_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    role: Mapped[str] = mapped_column(String(24), nullable=False, default="user")  # user | owner | legacy_locked
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    active_resume_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+
+class UserSession(Base):
+    __tablename__ = "user_sessions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    csrf_token: Mapped[str] = mapped_column(String(64), nullable=False)
+    user_agent: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    ip_address: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    remember_me: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class AuthToken(Base):
+    __tablename__ = "auth_tokens"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    purpose: Mapped[str] = mapped_column(String(32), nullable=False, index=True)  # email_verify | password_reset
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class UserProfile(Base):
+    __tablename__ = "user_profiles"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    display_name: Mapped[str] = mapped_column(String(180), nullable=False, default="")
+    education: Mapped[str] = mapped_column(String(240), nullable=False, default="")
+    university: Mapped[str] = mapped_column(String(240), nullable=False, default="")
+    graduation_year: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    cgpa: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    experience_level: Mapped[str] = mapped_column(String(40), nullable=False, default="student_fresher")
+    preferred_roles_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    preferred_domains_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    preferred_industries_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    preferred_job_types_json: Mapped[str] = mapped_column(Text, nullable=False, default='["internship", "fresher"]')
+    preferred_locations_json: Mapped[str] = mapped_column(Text, nullable=False, default='["India"]')
+    preferred_work_modes_json: Mapped[str] = mapped_column(Text, nullable=False, default='["remote", "hybrid", "onsite"]')
+    availability: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    min_stipend_inr: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    min_salary_lpa: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    willing_to_relocate: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    exclude_paid_training: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    exclude_registration_fee: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    exclude_suspicious: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    exclude_unpaid: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    exclude_senior: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    match_weights_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    notifications_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    onboarding_completed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    onboarding_step: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+
+class UserSavedJob(Base):
+    __tablename__ = "user_saved_jobs"
+    __table_args__ = (UniqueConstraint("user_id", "job_id", name="uq_user_saved_job"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class UserHiddenJob(Base):
+    __tablename__ = "user_hidden_jobs"
+    __table_args__ = (UniqueConstraint("user_id", "job_id", name="uq_user_hidden_job"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class UserSavedSearch(Base):
+    __tablename__ = "user_saved_searches"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    filters_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class UserJobMatch(Base):
+    """Per-user, per-resume personalized matching score — cleanly separated from job authenticity."""
+
+    __tablename__ = "user_job_matches"
+    __table_args__ = (
+        UniqueConstraint("user_id", "job_id", "resume_id", name="uq_user_job_resume_match"),
+        Index("idx_user_job_match_rank", "user_id", "resume_id", "overall_score"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True)
+    resume_id: Mapped[int] = mapped_column(ForeignKey("resumes.id", ondelete="CASCADE"), nullable=False, index=True)
+
+    overall_score: Mapped[float] = mapped_column(Float, nullable=False, index=True)
+    skills_score: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    role_domain_score: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    experience_score: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    education_score: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    location_mode_score: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    salary_pref_score: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    freshness_score: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    semantic_score: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+
+    matching_skills_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    missing_skills_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    eligibility_concerns_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    explanation: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    scoring_engine: Mapped[str] = mapped_column(String(48), nullable=False, default="tfidf_fallback")
+    is_relevant: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
+    is_recommended: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    computed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class UserNotification(Base):
+    __tablename__ = "user_notifications"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False, default="info")
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    link_to: Mapped[Optional[str]] = mapped_column(String(240), nullable=True)
+    is_read: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class AIConversationMessage(Base):
+    __tablename__ = "ai_conversation_messages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    role: Mapped[str] = mapped_column(String(16), nullable=False)  # user | assistant
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    references_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)

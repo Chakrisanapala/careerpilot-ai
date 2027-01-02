@@ -70,9 +70,12 @@ class RealGmailTransport:
         return str(sent.get("id") or ""), str(sent.get("threadId") or "")
 
 
-def get_gmail_status(db: Session) -> dict[str, Any]:
+def get_gmail_status(db: Session, *, owner_user_id: Optional[int] = None) -> dict[str, Any]:
     settings = get_settings()
-    acct = db.query(GmailAccount).filter(GmailAccount.is_active.is_(True)).first()
+    q = db.query(GmailAccount).filter(GmailAccount.is_active.is_(True))
+    if owner_user_id is not None:
+        q = q.filter(GmailAccount.owner_user_id == owner_user_id)
+    acct = q.first()
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     daily_sent = 0
     if acct:
@@ -106,15 +109,15 @@ def get_gmail_status(db: Session) -> dict[str, Any]:
     }
 
 
-def build_oauth_authorization_url(*, include_reply_tracking: bool = False) -> dict[str, str]:
+def build_oauth_authorization_url(*, include_reply_tracking: bool = False, owner_user_id: Optional[int] = None) -> dict[str, str]:
     settings = get_settings()
     if not settings.gmail_oauth_configured:
         raise ValueError("Google OAuth credentials are not configured. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.")
     scopes = [SCOPE_GMAIL_SEND, SCOPE_USERINFO_EMAIL]
-    purpose = "gmail_send"
+    purpose = f"gmail_send_{owner_user_id}" if owner_user_id else "gmail_send"
     if include_reply_tracking:
         scopes.append(SCOPE_GMAIL_READONLY)
-        purpose = "gmail_reply_upgrade"
+        purpose = f"gmail_reply_{owner_user_id}" if owner_user_id else "gmail_reply_upgrade"
     state = generate_oauth_state(purpose=purpose)
     params = {
         "client_id": settings.google_client_id,
@@ -170,8 +173,18 @@ async def exchange_oauth_callback(db: Session, *, code: str, state: str) -> Gmai
             raise ValueError("Google userinfo response did not include an email address.")
 
     reply_enabled = SCOPE_GMAIL_READONLY in granted_scopes
-    db.query(GmailAccount).update({"is_active": False})
-    acct = db.query(GmailAccount).filter(GmailAccount.email == email).first()
+    owner_user_id: Optional[int] = None
+    if "_" in purpose_or_err:
+        tail = purpose_or_err.rsplit("_", 1)[-1]
+        if tail.isdigit():
+            owner_user_id = int(tail)
+    q_all = db.query(GmailAccount)
+    q_one = db.query(GmailAccount).filter(GmailAccount.email == email)
+    if owner_user_id is not None:
+        q_all = q_all.filter(GmailAccount.owner_user_id == owner_user_id)
+        q_one = q_one.filter(GmailAccount.owner_user_id == owner_user_id)
+    q_all.update({"is_active": False})
+    acct = q_one.first()
     expiry = datetime.now(timezone.utc) + __import__("datetime").timedelta(seconds=expires_in)
 
     if acct:
@@ -185,6 +198,7 @@ async def exchange_oauth_callback(db: Session, *, code: str, state: str) -> Gmai
         acct.connected_at = utcnow()
     else:
         acct = GmailAccount(
+            owner_user_id=owner_user_id,
             email=email,
             scopes_json=safe_json_dumps(granted_scopes),
             reply_tracking_enabled=reply_enabled,
@@ -200,8 +214,11 @@ async def exchange_oauth_callback(db: Session, *, code: str, state: str) -> Gmai
     return acct
 
 
-async def disconnect_gmail_account(db: Session) -> bool:
-    acct = db.query(GmailAccount).filter(GmailAccount.is_active.is_(True)).first()
+async def disconnect_gmail_account(db: Session, *, owner_user_id: Optional[int] = None) -> bool:
+    q = db.query(GmailAccount).filter(GmailAccount.is_active.is_(True))
+    if owner_user_id is not None:
+        q = q.filter(GmailAccount.owner_user_id == owner_user_id)
+    acct = q.first()
     if not acct:
         return False
     token_to_revoke = decrypt_secret(acct.encrypted_refresh_token) or decrypt_secret(acct.encrypted_access_token)
@@ -273,19 +290,25 @@ def send_approved_application_email(
     application_id: int,
     confirm_send: bool = False,
     transport: Optional[GmailTransport] = None,
+    owner_user_id: Optional[int] = None,
 ) -> dict[str, Any]:
     """Send ONE explicitly approved application email via Gmail API (or dry-run safeguard).
 
     Blocks unapproved applications, duplicate sends, missing recipients, and quota violations.
+    Never counts dry_run simulations as real submitted applications.
     """
     global _LAST_SEND_EPOCH
     settings = get_settings()
-    app_row = db.query(Application).filter(Application.id == application_id).first()
+    app_q = db.query(Application).filter(Application.id == application_id)
+    if owner_user_id is not None:
+        app_q = app_q.filter(Application.owner_user_id == owner_user_id)
+    app_row = app_q.first()
     if not app_row:
         raise ValueError("Application not found.")
 
     if not confirm_send:
         db.add(SendLog(
+            owner_user_id=app_row.owner_user_id,
             application_id=app_row.id,
             recipient_email=app_row.recipient_email or "",
             subject="(send blocked)",
@@ -295,11 +318,12 @@ def send_approved_application_email(
         db.commit()
         raise PermissionError("Explicit user send confirmation is required before sending any email.")
 
-    if app_row.gmail_message_id or app_row.status == "sent":
-        raise ValueError("Duplicate send prevented: this application has already been sent.")
+    if app_row.gmail_message_id or (app_row.status == "sent" and not app_row.is_dry_run):
+        raise ValueError("Duplicate send prevented: this application has already been sent or previewed.")
 
     if app_row.status != "approved" or not app_row.approved_at:
         db.add(SendLog(
+            owner_user_id=app_row.owner_user_id,
             application_id=app_row.id,
             recipient_email=app_row.recipient_email or "",
             subject="(send blocked)",
@@ -318,26 +342,25 @@ def send_approved_application_email(
         .first()
     )
     if not draft:
-        draft = (
-            db.query(EmailDraft)
-            .filter(EmailDraft.job_id == app_row.job_id, EmailDraft.is_active.is_(True))
-            .first()
-        )
+        draft_q = db.query(EmailDraft).filter(EmailDraft.job_id == app_row.job_id, EmailDraft.is_active.is_(True))
+        if app_row.owner_user_id is not None:
+            draft_q = draft_q.filter(EmailDraft.owner_user_id == app_row.owner_user_id)
+        draft = draft_q.first()
     if not draft:
         raise ValueError("No active email draft found for this application.")
 
     resume = db.query(Resume).filter(Resume.id == (app_row.resume_id or draft.resume_id)).first()
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-    # Dry-run safety path (used in tests and optional user preview mode) unless explicit mock transport injected
+    # Dry-run safety path — NEVER counted as a real submitted application!
     if settings.gmail_dry_run and transport is None:
         attachment_name = resume.original_filename if resume else None
         fake_msg_id = f"DRYRUN-{app_row.id}-{int(time.time())}"
-        app_row.status = "sent"
-        app_row.sent_at = utcnow()
+        app_row.is_dry_run = True
         app_row.gmail_message_id = fake_msg_id
-        app_row.last_evidence_note = "Simulated via GMAIL_DRY_RUN=true (no real email transmitted)."
+        app_row.last_evidence_note = "Dry-run preview recorded (GMAIL_DRY_RUN=true — NO real email transmitted; NOT counted as submitted)."
         db.add(SendLog(
+            owner_user_id=app_row.owner_user_id,
             application_id=app_row.id,
             draft_id=draft.id,
             recipient_email=app_row.recipient_email,
@@ -345,19 +368,29 @@ def send_approved_application_email(
             attachment_filename=attachment_name,
             gmail_message_id=fake_msg_id,
             status="dry_run",
+            is_dry_run=True,
         ))
         db.add(ApplicationEvent(
             application_id=app_row.id,
             from_status="approved",
-            to_status="sent",
+            to_status="approved",
             actor="system",
-            reason="Dry-run send completed (GMAIL_DRY_RUN=true; no real email sent).",
+            reason="Dry-run send preview completed (GMAIL_DRY_RUN=true; no real email sent; not counted as sent).",
             evidence_json=safe_json_dumps({"gmail_message_id": fake_msg_id, "dry_run": True}),
         ))
         db.commit()
-        return {"status": "dry_run", "gmail_message_id": fake_msg_id, "recipient": app_row.recipient_email, "attachment": attachment_name}
+        return {
+            "status": "dry_run",
+            "counted_as_sent": False,
+            "gmail_message_id": fake_msg_id,
+            "recipient": app_row.recipient_email,
+            "attachment": attachment_name,
+        }
 
-    acct = db.query(GmailAccount).filter(GmailAccount.is_active.is_(True)).first()
+    acct_q = db.query(GmailAccount).filter(GmailAccount.is_active.is_(True))
+    if owner_user_id is not None:
+        acct_q = acct_q.filter(GmailAccount.owner_user_id == owner_user_id)
+    acct = acct_q.first()
     if transport is None and not acct:
         raise RuntimeError("No Gmail account connected. Connect Gmail OAuth first.")
 
@@ -402,14 +435,18 @@ def send_approved_application_email(
             _LAST_SEND_EPOCH = time.monotonic()
         if acct:
             acct.daily_sent_count += 1
+        app_row.is_dry_run = isinstance(active_transport, MockGmailTransport)
         app_row.status = "sent"
         app_row.sent_at = utcnow()
         app_row.gmail_message_id = msg_id
         app_row.gmail_thread_id = thread_id
         app_row.last_error = None
+        if resume and not app_row.resume_filename_snapshot:
+            app_row.resume_filename_snapshot = resume.original_filename
         send_status = "mock_sent" if isinstance(active_transport, MockGmailTransport) else "sent"
         app_row.last_evidence_note = f"Sent via {send_status} (message ID: {msg_id})."
         db.add(SendLog(
+            owner_user_id=app_row.owner_user_id,
             application_id=app_row.id,
             gmail_account_id=acct.id if acct else None,
             draft_id=draft.id,
@@ -419,6 +456,7 @@ def send_approved_application_email(
             gmail_message_id=msg_id,
             gmail_thread_id=thread_id,
             status=send_status,
+            is_dry_run=isinstance(active_transport, MockGmailTransport),
         ))
         db.add(ApplicationEvent(
             application_id=app_row.id,
@@ -442,6 +480,7 @@ def send_approved_application_email(
             contact.bounce_count += 1
             contact.last_delivery_status = "send_failed"
         db.add(SendLog(
+            owner_user_id=app_row.owner_user_id,
             application_id=app_row.id,
             gmail_account_id=acct.id if acct else None,
             draft_id=draft.id,

@@ -8,9 +8,11 @@ from typing import Any, Optional
 from sqlalchemy.orm import Session
 
 from app.models.entities import (
+    AIConversationMessage,
     Application,
     AppSetting,
     CompanyProfile,
+    DiscoveryRun,
     EmailDraft,
     EmailVerification,
     FraudAssessment,
@@ -21,8 +23,15 @@ from app.models.entities import (
     JobSourceEvidence,
     RecruitmentContact,
     Resume,
+    User,
+    UserHiddenJob,
+    UserJobMatch,
+    UserProfile,
+    UserSavedJob,
+    UserSavedSearch,
     utcnow,
 )
+from app.services.auth_service import get_active_resume_for_user, get_or_create_user_profile, serialize_profile
 from app.services.company_dna import normalize_company_key, serialize_company_profile
 from app.utils import COMMON_SKILLS, DOMAIN_KEYWORDS, INDIA_LOCATION_KEYWORDS, extract_skills, safe_json_dumps, safe_json_loads
 
@@ -140,7 +149,10 @@ def _set_json_setting(db: Session, key: str, value: Any) -> None:
     db.commit()
 
 
-def get_user_profile(db: Session) -> dict[str, Any]:
+def get_user_profile(db: Session, user: Optional[User] = None) -> dict[str, Any]:
+    if user:
+        prof = get_or_create_user_profile(db, user)
+        return serialize_profile(user, prof)
     return _get_json_setting(
         db,
         "user_profile",
@@ -163,7 +175,54 @@ def get_user_profile(db: Session) -> dict[str, Any]:
     )
 
 
-def save_user_profile(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
+def save_user_profile(db: Session, payload: dict[str, Any], user: Optional[User] = None) -> dict[str, Any]:
+    if user:
+        prof = get_or_create_user_profile(db, user)
+        if "name" in payload or "display_name" in payload:
+            nm = str(payload.get("display_name") or payload.get("name") or "").strip()
+            if nm:
+                prof.display_name = nm[:180]
+                user.full_name = nm[:180]
+        for f in ("education", "university", "graduation_year", "cgpa", "experience_level", "availability"):
+            if f in payload:
+                setattr(prof, f, str(payload[f] or "").strip()[:240])
+        if "preferred_domains" in payload and isinstance(payload["preferred_domains"], list):
+            prof.preferred_domains_json = safe_json_dumps(payload["preferred_domains"])
+        elif any(k in payload for k in ("primary_interest", "secondary_interest", "additional_interests")):
+            doms = [
+                str(x).strip()
+                for x in [payload.get("primary_interest"), payload.get("secondary_interest"), *(payload.get("additional_interests") or [])]
+                if x and str(x).strip()
+            ]
+            prof.preferred_domains_json = safe_json_dumps(list(dict.fromkeys(doms)))
+        if "preferred_locations" in payload and isinstance(payload["preferred_locations"], list):
+            prof.preferred_locations_json = safe_json_dumps(payload["preferred_locations"])
+        elif "location" in payload:
+            prof.preferred_locations_json = safe_json_dumps([str(payload["location"]).strip() or "India"])
+        if "preferred_work_modes" in payload and isinstance(payload["preferred_work_modes"], list):
+            prof.preferred_work_modes_json = safe_json_dumps(payload["preferred_work_modes"])
+        elif "work_preferences" in payload and isinstance(payload["work_preferences"], list):
+            prof.preferred_work_modes_json = safe_json_dumps(payload["work_preferences"])
+        if "preferred_job_types" in payload and isinstance(payload["preferred_job_types"], list):
+            prof.preferred_job_types_json = safe_json_dumps(payload["preferred_job_types"])
+        if "preferred_roles" in payload and isinstance(payload["preferred_roles"], list):
+            prof.preferred_roles_json = safe_json_dumps(payload["preferred_roles"])
+        if "min_stipend_inr" in payload:
+            prof.min_stipend_inr = int(payload["min_stipend_inr"]) if payload["min_stipend_inr"] not in (None, "") else None
+        if "min_salary_lpa" in payload:
+            prof.min_salary_lpa = float(payload["min_salary_lpa"]) if payload["min_salary_lpa"] not in (None, "") else None
+        for bf in ("willing_to_relocate", "exclude_paid_training", "exclude_registration_fee", "exclude_suspicious", "exclude_unpaid", "exclude_senior", "onboarding_completed"):
+            if bf in payload:
+                setattr(prof, bf, bool(payload[bf]))
+        db.commit()
+        db.refresh(prof)
+        try:
+            from app.services.matching import recompute_user_matches
+
+            recompute_user_matches(db, user)
+        except Exception:
+            pass
+        return serialize_profile(user, prof)
     current = get_user_profile(db)
     allowed = set(current.keys())
     for k, v in payload.items():
@@ -173,11 +232,18 @@ def save_user_profile(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
     return current
 
 
-def get_saved_searches(db: Session) -> list[dict[str, Any]]:
+def get_saved_searches(db: Session, user: Optional[User] = None) -> list[dict[str, Any]]:
+    if user:
+        rows = db.query(UserSavedSearch).filter(UserSavedSearch.user_id == user.id).order_by(UserSavedSearch.created_at.desc()).all()
+        return [{"id": str(r.id), "name": r.name, "filters": safe_json_loads(r.filters_json, {}), "created_at": r.created_at.isoformat()} for r in rows]
     return _get_json_setting(db, "saved_searches", [])
 
 
-def add_saved_search(db: Session, name: str, filters: dict[str, Any]) -> list[dict[str, Any]]:
+def add_saved_search(db: Session, name: str, filters: dict[str, Any], user: Optional[User] = None) -> list[dict[str, Any]]:
+    if user:
+        db.add(UserSavedSearch(user_id=user.id, name=name[:80], filters_json=safe_json_dumps(filters)))
+        db.commit()
+        return get_saved_searches(db, user)
     items = get_saved_searches(db)
     items.insert(0, {"id": f"ss-{int(utcnow().timestamp()*1000)}", "name": name[:80], "filters": filters, "created_at": utcnow().isoformat()})
     items = items[:25]
@@ -185,17 +251,32 @@ def add_saved_search(db: Session, name: str, filters: dict[str, Any]) -> list[di
     return items
 
 
-def delete_saved_search(db: Session, search_id: str) -> list[dict[str, Any]]:
+def delete_saved_search(db: Session, search_id: str, user: Optional[User] = None) -> list[dict[str, Any]]:
+    if user:
+        if search_id.isdigit():
+            db.query(UserSavedSearch).filter(UserSavedSearch.user_id == user.id, UserSavedSearch.id == int(search_id)).delete()
+            db.commit()
+        return get_saved_searches(db, user)
     items = [x for x in get_saved_searches(db) if x.get("id") != search_id]
     _set_json_setting(db, "saved_searches", items)
     return items
 
 
-def get_hidden_job_ids(db: Session) -> list[int]:
+def get_hidden_job_ids(db: Session, user: Optional[User] = None) -> list[int]:
+    if user:
+        return [r.job_id for r in db.query(UserHiddenJob).filter(UserHiddenJob.user_id == user.id).all()]
     return [int(x) for x in _get_json_setting(db, "hidden_job_ids", []) if str(x).isdigit()]
 
 
-def toggle_hidden_job(db: Session, job_id: int, hide: bool = True) -> list[int]:
+def toggle_hidden_job(db: Session, job_id: int, hide: bool = True, user: Optional[User] = None) -> list[int]:
+    if user:
+        existing = db.query(UserHiddenJob).filter(UserHiddenJob.user_id == user.id, UserHiddenJob.job_id == job_id).first()
+        if hide and not existing:
+            db.add(UserHiddenJob(user_id=user.id, job_id=job_id))
+        elif not hide and existing:
+            db.delete(existing)
+        db.commit()
+        return get_hidden_job_ids(db, user)
     ids = set(get_hidden_job_ids(db))
     if hide:
         ids.add(job_id)
@@ -206,11 +287,21 @@ def toggle_hidden_job(db: Session, job_id: int, hide: bool = True) -> list[int]:
     return out
 
 
-def get_saved_job_ids(db: Session) -> list[int]:
+def get_saved_job_ids(db: Session, user: Optional[User] = None) -> list[int]:
+    if user:
+        return [r.job_id for r in db.query(UserSavedJob).filter(UserSavedJob.user_id == user.id).all()]
     return [int(x) for x in _get_json_setting(db, "saved_job_ids", []) if str(x).isdigit()]
 
 
-def toggle_saved_job(db: Session, job_id: int, save: bool = True) -> list[int]:
+def toggle_saved_job(db: Session, job_id: int, save: bool = True, user: Optional[User] = None) -> list[int]:
+    if user:
+        existing = db.query(UserSavedJob).filter(UserSavedJob.user_id == user.id, UserSavedJob.job_id == job_id).first()
+        if save and not existing:
+            db.add(UserSavedJob(user_id=user.id, job_id=job_id))
+        elif not save and existing:
+            db.delete(existing)
+        db.commit()
+        return get_saved_job_ids(db, user)
     ids = set(get_saved_job_ids(db))
     if save:
         ids.add(job_id)
@@ -221,11 +312,199 @@ def toggle_saved_job(db: Session, job_id: int, save: bool = True) -> list[int]:
     return out
 
 
-def build_daily_career_brief(db: Session) -> dict[str, Any]:
+def build_daily_career_brief(db: Session, user: Optional[User] = None) -> dict[str, Any]:
     now = utcnow()
     cutoff_24h = now - timedelta(hours=24)
-    live_jobs = db.query(Job).filter(Job.is_test_fixture.is_(False))
-    total_jobs = live_jobs.count()
+    live_jobs = db.query(Job).filter(Job.is_test_fixture.is_(False), Job.is_active.is_(True))
+    total_external_jobs = live_jobs.count()
+
+    if user:
+        active_resume = get_active_resume_for_user(db, user)
+        resumes_count = db.query(Resume).filter(Resume.owner_user_id == user.id, Resume.is_active.is_(True), Resume.is_test_fixture.is_(False)).count()
+        saved_ids = get_saved_job_ids(db, user)
+        hidden_ids = set(get_hidden_job_ids(db, user))
+        apps = db.query(Application).filter(Application.owner_user_id == user.id, Application.is_test_fixture.is_(False)).all()
+        replies = db.query(InboxMessage).filter(InboxMessage.owner_user_id == user.id, InboxMessage.is_test_fixture.is_(False), InboxMessage.classification != "unrelated").count()
+        last_run = db.query(DiscoveryRun).filter(DiscoveryRun.owner_user_id == user.id).order_by(DiscoveryRun.started_at.desc()).first()
+        if not last_run:
+            last_run = db.query(DiscoveryRun).order_by(DiscoveryRun.started_at.desc()).first()
+
+        # Personalized matches strictly scoped to this user & active resume!
+        matched_rows: list[tuple[Job, UserJobMatch, Optional[FraudAssessment]]] = []
+        matched_jobs_count = 0
+        strong_matches = 0
+        new_relevant_24h = 0
+        high_conf_relevant = 0
+        suspicious_blocked = 0
+
+        if active_resume:
+            m_query = (
+                db.query(UserJobMatch, Job)
+                .join(Job, Job.id == UserJobMatch.job_id)
+                .filter(
+                    UserJobMatch.user_id == user.id,
+                    UserJobMatch.resume_id == active_resume.id,
+                    Job.is_test_fixture.is_(False),
+                    Job.is_active.is_(True),
+                )
+                .order_by(UserJobMatch.is_relevant.desc(), UserJobMatch.overall_score.desc())
+                .all()
+            )
+            if not m_query and total_external_jobs > 0:
+                from app.services.matching import recompute_user_matches
+
+                recompute_user_matches(db, user, resume=active_resume)
+                m_query = (
+                    db.query(UserJobMatch, Job)
+                    .join(Job, Job.id == UserJobMatch.job_id)
+                    .filter(
+                        UserJobMatch.user_id == user.id,
+                        UserJobMatch.resume_id == active_resume.id,
+                        Job.is_test_fixture.is_(False),
+                        Job.is_active.is_(True),
+                    )
+                    .order_by(UserJobMatch.is_relevant.desc(), UserJobMatch.overall_score.desc())
+                    .all()
+                )
+
+            fa_map = {
+                fa.job_id: fa
+                for fa in db.query(FraudAssessment).filter(FraudAssessment.is_latest.is_(True)).all()
+            }
+            for ujm, j in m_query:
+                fa = fa_map.get(j.id)
+                if fa and fa.classification in ("suspicious", "high_risk"):
+                    suspicious_blocked += 1
+                if ujm.is_relevant:
+                    matched_jobs_count += 1
+                    if ujm.overall_score >= 65.0:
+                        strong_matches += 1
+                    disc = j.discovered_at if j.discovered_at.tzinfo else j.discovered_at.replace(tzinfo=timezone.utc)
+                    if disc >= cutoff_24h:
+                        new_relevant_24h += 1
+                    if fa and fa.classification == "high_confidence":
+                        high_conf_relevant += 1
+                    if j.id not in hidden_ids:
+                        matched_rows.append((j, ujm, fa))
+
+        # Count REAL submitted applications only (never dry-run simulations!)
+        sent_real = sum(1 for a in apps if a.status == "sent" and not a.is_dry_run)
+        pending_apps = sum(1 for a in apps if a.status in ("shortlisted", "draft_ready", "approved"))
+        interviews = sum(1 for a in apps if a.status == "interview")
+        status_counts = Counter(a.status for a in apps if not (a.status == "sent" and a.is_dry_run))
+        funnel = [
+            {"stage": "Matched", "count": matched_jobs_count},
+            {"stage": "Saved", "count": len(saved_ids)},
+            {"stage": "Applied", "count": sent_real},
+            {"stage": "Responses", "count": status_counts["reply_received"] + replies},
+            {"stage": "Interviews", "count": interviews},
+            {"stage": "Offers", "count": status_counts["selected"]},
+        ]
+
+        if not active_resume:
+            next_action = {"label": "Upload your resume to unlock personalized matches", "to": "/resumes"}
+            summary_lines = [
+                f"Upload a resume to match against {total_external_jobs} collected external job(s)."
+                if total_external_jobs > 0
+                else "Upload your resume and run Discover Jobs to start finding opportunities."
+            ]
+        elif matched_jobs_count == 0:
+            next_action = {"label": "Run Discover Jobs for your target role & location", "to": "/discover"}
+            summary_lines = [
+                f"0 roles matched your active resume ({active_resume.title}) across {total_external_jobs} external listing(s). Try refreshing discovery for your skills."
+            ]
+        else:
+            next_action = {"label": "Review top matched opportunities", "to": "/discover"}
+            summary_lines = [
+                f"{matched_jobs_count} opportunity(ies) match your active resume ({active_resume.title}); {high_conf_relevant} high-confidence."
+            ]
+
+        best_opportunities = [
+            {
+                "id": j.id,
+                "title": j.title,
+                "company": j.company,
+                "location": j.location,
+                "work_mode": j.work_mode,
+                "job_type": j.job_type,
+                "salary_text": j.salary_text,
+                "posted_at": j.posted_at.isoformat() if j.posted_at else None,
+                "discovered_at": j.discovered_at.isoformat(),
+                "match_score": ujm.overall_score,
+                "matching_skills": safe_json_loads(ujm.matching_skills_json, [])[:4],
+                "missing_skills": safe_json_loads(ujm.missing_skills_json, [])[:3],
+                "classification": fa.classification if fa else "unverified",
+                "trust_score": fa.trust_score if fa else None,
+                "care_score": j.care_score,
+                "care_tier": j.care_tier,
+                "source_name": j.source_name,
+            }
+            for j, ujm, fa in matched_rows[:5]
+        ]
+
+        recent_apps = [
+            {
+                "id": a.id,
+                "job_id": a.job_id,
+                "job_title": a.job.title if a.job else "",
+                "company": a.job.company if a.job else "",
+                "status": a.status,
+                "is_dry_run": bool(a.is_dry_run),
+                "updated_at": a.updated_at.isoformat(),
+            }
+            for a in sorted(apps, key=lambda x: x.updated_at, reverse=True)[:5]
+        ]
+
+        deadlines = (
+            live_jobs.filter(Job.expires_at.isnot(None), Job.expires_at >= now, Job.expires_at <= now + timedelta(days=14))
+            .order_by(Job.expires_at.asc())
+            .limit(5)
+            .all()
+        )
+
+        return {
+            "metrics": {
+                "total_external_jobs": total_external_jobs,
+                "total_jobs": matched_jobs_count,
+                "matched_jobs": matched_jobs_count,
+                "saved_jobs": len(saved_ids),
+                "applications_sent": sent_real,
+                "newly_discovered_24h": new_relevant_24h,
+                "high_confidence": high_conf_relevant,
+                "strong_matches": strong_matches,
+                "pending_applications": pending_apps,
+                "interviews_scheduled": interviews,
+                "suspicious_blocked": suspicious_blocked,
+                "recruiter_replies": replies,
+                "resumes_uploaded": resumes_count,
+            },
+            "last_updated_at": (last_run.finished_at or last_run.started_at).isoformat() if last_run else None,
+            "summary_lines": summary_lines,
+            "next_action": next_action,
+            "funnel": funnel,
+            "recent_applications": recent_apps,
+            "upcoming_deadlines": [
+                {"id": j.id, "title": j.title, "company": j.company, "expires_at": j.expires_at.isoformat() if j.expires_at else None}
+                for j in deadlines
+            ],
+            "best_opportunities": best_opportunities,
+            "active_resume": (
+                {
+                    "id": active_resume.id,
+                    "title": active_resume.title,
+                    "original_filename": active_resume.original_filename,
+                    "category": active_resume.category,
+                    "skills": safe_json_loads(active_resume.skills_json, [])[:10],
+                    "updated_at": active_resume.updated_at.isoformat() if active_resume.updated_at else None,
+                }
+                if active_resume
+                else None
+            ),
+            "generated_at": now.isoformat(),
+        }
+
+    # Legacy fallback path when called without user context (kept for unit tests)
+    total_jobs = total_external_jobs
     new_24h = live_jobs.filter(Job.discovered_at >= cutoff_24h).count()
 
     high_conf = (
@@ -408,9 +687,14 @@ def build_opportunity_passport(db: Session, job: Job) -> dict[str, Any]:
     }
 
 
-def build_proof_of_fit(db: Session, job: Job, resume_id: Optional[int] = None) -> dict[str, Any]:
+def build_proof_of_fit(db: Session, job: Job, resume_id: Optional[int] = None, user: Optional[User] = None) -> dict[str, Any]:
     resume: Optional[Resume] = None
-    if resume_id:
+    if user:
+        if resume_id:
+            resume = db.query(Resume).filter(Resume.id == resume_id, Resume.owner_user_id == user.id).first()
+        else:
+            resume = get_active_resume_for_user(db, user)
+    elif resume_id:
         resume = db.query(Resume).filter(Resume.id == resume_id).first()
     else:
         best_match = (
@@ -471,26 +755,37 @@ def evaluate_application_readiness(
     recipient_email: Optional[str] = None,
     subject: Optional[str] = None,
     body: Optional[str] = None,
+    user: Optional[User] = None,
 ) -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
     def add(key: str, label: str, state: str, detail: str, fix_to: str):
         checks.append({"key": key, "label": label, "state": state, "detail": detail, "fix_to": fix_to})
 
-    resume = db.query(Resume).filter(Resume.id == resume_id).first() if resume_id else db.query(Resume).filter(Resume.is_test_fixture.is_(False)).order_by(Resume.is_default.desc()).first()
+    if user:
+        resume = db.query(Resume).filter(Resume.id == resume_id, Resume.owner_user_id == user.id).first() if resume_id else get_active_resume_for_user(db, user)
+    else:
+        resume = db.query(Resume).filter(Resume.id == resume_id).first() if resume_id else db.query(Resume).filter(Resume.is_test_fixture.is_(False)).order_by(Resume.is_default.desc()).first()
     if resume:
         add("resume_selected", "Resume selected", "pass", f"{resume.title} ({resume.original_filename})", "/resumes")
     else:
         add("resume_selected", "Resume selected", "fail", "No resume uploaded or selected.", "/resumes")
 
-    match = db.query(JobResumeMatch).filter(JobResumeMatch.job_id == job.id, JobResumeMatch.resume_id == resume.id).first() if resume else None
-    if match and match.overall_score >= 55:
-        add("resume_match", "Resume compatibility", "pass", f"Match score {match.overall_score}/100 ({match.scoring_engine}).", f"/jobs/{job.id}")
-    elif match:
-        add("resume_match", "Resume compatibility", "warn", f"Low match score ({match.overall_score}/100). Review Proof of Fit.", f"/jobs/{job.id}")
+    if user and resume:
+        ujm = db.query(UserJobMatch).filter(UserJobMatch.user_id == user.id, UserJobMatch.job_id == job.id, UserJobMatch.resume_id == resume.id).first()
+        match_score = ujm.overall_score if ujm else None
+        match_eng = ujm.scoring_engine if ujm else None
+    else:
+        match = db.query(JobResumeMatch).filter(JobResumeMatch.job_id == job.id, JobResumeMatch.resume_id == resume.id).first() if resume else None
+        match_score = match.overall_score if match else None
+        match_eng = match.scoring_engine if match else None
+    if match_score is not None and match_score >= 55:
+        add("resume_match", "Resume compatibility", "pass", f"Match score {match_score}/100 ({match_eng}).", f"/jobs/{job.id}")
+    elif match_score is not None:
+        add("resume_match", "Resume compatibility", "warn", f"Low match score ({match_score}/100). Review match breakdown.", f"/jobs/{job.id}")
     else:
         add("resume_match", "Resume compatibility", "warn", "Resume has not been matched against this job yet.", f"/jobs/{job.id}")
 
-    profile = get_user_profile(db)
+    profile = get_user_profile(db, user=user)
     grad = str(profile.get("graduation_year") or "").strip()
     if grad and job.description_text:
         if "no freshers" in job.description_text.lower():
@@ -513,7 +808,10 @@ def evaluate_application_readiness(
     else:
         add("job_active", "Vacancy still active", "block", "Vacancy appears expired or inactive.", f"/jobs/{job.id}")
 
-    sent_dup = db.query(Application).filter(Application.job_id == job.id, Application.status == "sent").first()
+    dup_q = db.query(Application).filter(Application.job_id == job.id, Application.status == "sent", Application.is_dry_run.is_(False))
+    if user:
+        dup_q = dup_q.filter(Application.owner_user_id == user.id)
+    sent_dup = dup_q.first()
     if sent_dup:
         add("duplicate_check", "Duplicate prevention", "block", "Already sent an application for this job.", "/applications")
     else:
@@ -541,11 +839,14 @@ def evaluate_application_readiness(
     else:
         add("body_ok", "Personalized email body", "warn", "Generate or write a personalized application email.", "/queue")
 
-    gmail = db.query(GmailAccount).filter(GmailAccount.is_active.is_(True)).first()
+    gq = db.query(GmailAccount).filter(GmailAccount.is_active.is_(True))
+    if user:
+        gq = gq.filter(GmailAccount.owner_user_id == user.id)
+    gmail = gq.first()
     if gmail:
-        add("gmail_connected", "Gmail connected", "pass", f"Connected as {gmail.email}.", "/integrations")
+        add("gmail_connected", "Gmail connected", "pass", f"Connected as {gmail.email}.", "/settings")
     else:
-        add("gmail_connected", "Gmail connected", "warn", "Gmail OAuth not connected (drafting still works).", "/integrations")
+        add("gmail_connected", "Gmail connected", "warn", "Gmail OAuth not connected (drafting still works).", "/settings")
 
     has_block = any(c["state"] in ("block", "fail") for c in checks)
     has_warn = any(c["state"] == "warn" for c in checks)
@@ -553,16 +854,22 @@ def evaluate_application_readiness(
     return {"outcome": outcome, "checks": checks}
 
 
-def compare_jobs(db: Session, job_ids: list[int], priorities: Optional[dict[str, float]] = None) -> dict[str, Any]:
+def compare_jobs(db: Session, job_ids: list[int], priorities: Optional[dict[str, float]] = None, user: Optional[User] = None) -> dict[str, Any]:
     clean_ids = list(dict.fromkeys(job_ids))[:4]
     jobs = db.query(Job).filter(Job.id.in_(clean_ids)).all()
     if not jobs:
         return {"items": [], "recommendation": None, "note": "Select 2 to 4 opportunities to compare."}
 
+    active_res = get_active_resume_for_user(db, user) if user else None
     items: list[dict[str, Any]] = []
     for j in jobs:
         fa = db.query(FraudAssessment).filter(FraudAssessment.job_id == j.id, FraudAssessment.is_latest.is_(True)).first()
-        bm = db.query(JobResumeMatch).filter(JobResumeMatch.job_id == j.id).order_by(JobResumeMatch.overall_score.desc()).first()
+        if user and active_res:
+            ujm = db.query(UserJobMatch).filter(UserJobMatch.user_id == user.id, UserJobMatch.resume_id == active_res.id, UserJobMatch.job_id == j.id).first()
+            match_val = ujm.overall_score if ujm else None
+        else:
+            bm = db.query(JobResumeMatch).filter(JobResumeMatch.job_id == j.id).order_by(JobResumeMatch.overall_score.desc()).first()
+            match_val = bm.overall_score if bm else None
         items.append({
             "id": j.id,
             "title": j.title,
@@ -572,7 +879,7 @@ def compare_jobs(db: Session, job_ids: list[int], priorities: Optional[dict[str,
             "location": j.location,
             "work_mode": j.work_mode,
             "skills": safe_json_loads(j.skills_json, [])[:10],
-            "match_score": bm.overall_score if bm else None,
+            "match_score": match_val,
             "trust_score": fa.trust_score if fa else None,
             "classification": fa.classification if fa else "unverified",
             "care_score": j.care_score,
@@ -615,10 +922,14 @@ def simulate_what_if(
     allow_onsite_locations: list[str],
     include_unpaid: bool = False,
     resume_id: Optional[int] = None,
+    user: Optional[User] = None,
 ) -> dict[str, Any]:
     """Hypothetical Career What-If simulation over real discovered vacancies."""
     jobs = db.query(Job).filter(Job.is_test_fixture.is_(False), Job.is_active.is_(True)).all()
-    resume = db.query(Resume).filter(Resume.id == resume_id).first() if resume_id else db.query(Resume).filter(Resume.is_test_fixture.is_(False)).order_by(Resume.is_default.desc()).first()
+    if user:
+        resume = db.query(Resume).filter(Resume.id == resume_id, Resume.owner_user_id == user.id).first() if resume_id else get_active_resume_for_user(db, user)
+    else:
+        resume = db.query(Resume).filter(Resume.id == resume_id).first() if resume_id else db.query(Resume).filter(Resume.is_test_fixture.is_(False)).order_by(Resume.is_default.desc()).first()
     base_skills = {s.lower() for s in safe_json_loads(resume.skills_json, [])} if resume else set()
     sim_skills = base_skills | {s.strip().lower() for s in added_skills if s.strip()}
     extra_locs = [l.strip().lower() for l in allow_onsite_locations if l.strip()]
@@ -712,10 +1023,19 @@ def check_email_quality(
     }
 
 
-def answer_career_assistant(db: Session, prompt: str) -> dict[str, Any]:
-    """Grounded AI Career Command Center using actual DB records only — never sends emails."""
+def answer_career_assistant(db: Session, prompt: str, user: Optional[User] = None) -> dict[str, Any]:
+    """Grounded AI Career Command Center using actual user-scoped DB records — never sends emails."""
     low = (prompt or "").lower().strip()
     refs: list[dict[str, Any]] = []
+    if user:
+        db.add(AIConversationMessage(user_id=user.id, role="user", content=prompt[:800], references_json="[]"))
+        db.flush()
+
+    def _finish(reply: str, references: list[dict[str, Any]]) -> dict[str, Any]:
+        if user:
+            db.add(AIConversationMessage(user_id=user.id, role="assistant", content=reply, references_json=safe_json_dumps(references)))
+            db.commit()
+        return {"reply": reply, "references": references}
 
     if any(w in low for w in ("flag", "scam", "suspicious", "risk", "fake")):
         flagged = (
@@ -726,64 +1046,88 @@ def answer_career_assistant(db: Session, prompt: str) -> dict[str, Any]:
             .all()
         )
         if not flagged:
-            return {"reply": "No jobs are currently flagged as suspicious or high risk in your database.", "references": []}
-        lines = ["Here are the postings currently flagged by ScamShield AI:"]
+            return _finish("No jobs are currently flagged as suspicious or high risk in the catalog.", [])
+        lines = ["Here are the postings currently flagged by ScamShield:"]
         for j, fa in flagged:
             lines.append(f"• {j.title} at {j.company} ({fa.classification}, score {fa.trust_score}/100): {fa.summary}")
             refs.append({"label": f"{j.title} — {j.company}", "to": f"/jobs/{j.id}"})
-        return {"reply": "\n".join(lines), "references": refs}
+        return _finish("\n".join(lines), refs)
 
     if any(w in low for w in ("repl", "inbox", "interview", "assessment")):
-        msgs = db.query(InboxMessage).filter(InboxMessage.is_test_fixture.is_(False)).order_by(InboxMessage.received_at.desc()).limit(6).all()
+        iq = db.query(InboxMessage).filter(InboxMessage.is_test_fixture.is_(False))
+        if user:
+            iq = iq.filter(InboxMessage.owner_user_id == user.id)
+        msgs = iq.order_by(InboxMessage.received_at.desc()).limit(6).all()
         if not msgs:
-            return {"reply": "No classified recruiter replies are recorded yet. Connect Gmail with separate `gmail.readonly` consent to enable Smart Inbox.", "references": [{"label": "Open Smart Inbox", "to": "/inbox"}]}
-        lines = ["Recent classified Smart Inbox messages:"]
+            return _finish("No classified recruiter replies are recorded yet for your account. Connect Gmail with separate `gmail.readonly` consent in Settings → Connected Accounts.", [{"label": "Settings", "to": "/settings"}])
+        lines = ["Recent classified recruiter messages:"]
         for m in msgs:
             lines.append(f"• [{m.classification}] {m.subject} from {m.sender_email}")
-        return {"reply": "\n".join(lines), "references": [{"label": "Open Smart Inbox", "to": "/inbox"}]}
+        return _finish("\n".join(lines), [{"label": "Applications", "to": "/applications"}])
 
     if any(w in low for w in ("contacted", "applied", "sent", "company history", "already")):
-        apps = db.query(Application).filter(Application.is_test_fixture.is_(False)).order_by(Application.updated_at.desc()).limit(10).all()
+        aq = db.query(Application).filter(Application.is_test_fixture.is_(False))
+        if user:
+            aq = aq.filter(Application.owner_user_id == user.id)
+        apps = aq.order_by(Application.updated_at.desc()).limit(10).all()
         if not apps:
-            return {"reply": "You have not recorded any applications yet.", "references": [{"label": "Discover Jobs", "to": "/discover"}]}
-        lines = ["Companies in your Career Memory:"]
+            return _finish("You have not recorded any applications yet on this account.", [{"label": "Discover Jobs", "to": "/discover"}])
+        lines = ["Companies in your application history:"]
         for a in apps:
             j = a.job
-            lines.append(f"• {j.company if j else 'Company'} — {j.title if j else ''} [{a.status}]")
+            dry = " (dry-run)" if a.is_dry_run else ""
+            lines.append(f"• {j.company if j else 'Company'} — {j.title if j else ''} [{a.status}{dry}]")
             if j:
                 refs.append({"label": j.company, "to": f"/jobs/{j.id}"})
-        return {"reply": "\n".join(lines), "references": refs}
+        return _finish("\n".join(lines), refs)
 
     if any(w in low for w in ("skill", "learn", "gap")):
         from app.services.skill_gap import compute_skill_gap_intelligence
 
-        sg = compute_skill_gap_intelligence(db)
+        sg = compute_skill_gap_intelligence(db, user=user)
         missing = sg["missing_skill_priorities"][:6]
         if not missing:
-            return {"reply": "Discover vacancies and upload your resume so I can analyze real recurring missing skills.", "references": [{"label": "Skill Gap Analysis", "to": "/skills"}]}
-        lines = [f"Based on {sg['jobs_analyzed']} discovered job(s), top missing skills to prioritize:"]
+            return _finish("Upload a resume and discover matching jobs so I can compute your real skill gaps.", [{"label": "My Resumes", "to": "/resumes"}])
+        lines = [f"Based on {sg['jobs_analyzed']} job(s) matching your profile & active resume, top missing skills:"]
         for m in missing:
             lines.append(f"• {m['skill']} — requested in {m['job_count']} job(s) ({m['demand_pct']}%, priority: {m['priority']})")
-        return {"reply": "\n".join(lines), "references": [{"label": "Open Skill Gap Analysis", "to": "/skills"}]}
+        return _finish("\n".join(lines), [{"label": "My Resumes", "to": "/resumes"}])
 
     if any(w in low for w in ("compare", "best", "top", "match", "internship", "find")):
+        if user:
+            ar = get_active_resume_for_user(db, user)
+            if not ar:
+                return _finish("Upload your resume first so I can find jobs tailored specifically to your skills and preferences.", [{"label": "My Resumes", "to": "/resumes"}])
+            matched = (
+                db.query(UserJobMatch, Job)
+                .join(Job, Job.id == UserJobMatch.job_id)
+                .filter(UserJobMatch.user_id == user.id, UserJobMatch.resume_id == ar.id, UserJobMatch.is_relevant.is_(True), Job.is_active.is_(True))
+                .order_by(UserJobMatch.overall_score.desc())
+                .limit(5)
+                .all()
+            )
+            if not matched:
+                return _finish(f"No matching jobs found yet for resume '{ar.title}'. Run Discover Jobs to search for your target roles.", [{"label": "Discover Jobs", "to": "/discover"}])
+            lines = [f"Top opportunities matching your active resume ({ar.title}):"]
+            for ujm, j in matched:
+                lines.append(f"• {j.title} at {j.company} ({j.location}, Match: {ujm.overall_score}%)")
+                refs.append({"label": f"{j.title} — {j.company}", "to": f"/jobs/{j.id}"})
+            return _finish("\n".join(lines), refs)
         jobs = db.query(Job).filter(Job.is_test_fixture.is_(False), Job.is_active.is_(True)).order_by(Job.care_score.desc().nullslast()).limit(5).all()
         if not jobs:
-            return {"reply": "No active jobs discovered yet. Launch Live Discovery first.", "references": [{"label": "Discover Jobs", "to": "/discover"}]}
+            return _finish("No active jobs discovered yet. Launch Live Discovery first.", [{"label": "Discover Jobs", "to": "/discover"}])
         lines = ["Top active opportunities ranked by CARE score (heuristic, uncalibrated):"]
         for j in jobs:
-            lines.append(f"• {j.title} at {j.company} ({j.location}, CARE: {j.care_score or '—'}, {j.care_recommendation or 'review'})")
+            lines.append(f"• {j.title} at {j.company} ({j.location}, CARE: {j.care_score or '—'})")
             refs.append({"label": f"{j.title} — {j.company}", "to": f"/jobs/{j.id}"})
-        return {"reply": "\n".join(lines), "references": refs + [{"label": "Open Comparison Studio", "to": "/compare"}]}
+        return _finish("\n".join(lines), refs)
 
-    return {
-        "reply": (
-            "I answer strictly from your real workspace records and never send emails automatically. Try asking:\n"
-            "• \"Show my best 5 opportunities\"\n"
-            "• \"Why were jobs flagged by ScamShield?\"\n"
-            "• \"Which skills should I learn next?\"\n"
-            "• \"Show companies I already contacted\"\n"
-            "• \"Which applications have received replies?\""
-        ),
-        "references": [{"label": "Discover Jobs", "to": "/discover"}, {"label": "Application Queue", "to": "/queue"}],
-    }
+    return _finish(
+        "I answer strictly from your account's real workspace records and never send emails automatically. Try asking:\n"
+        "• \"Show my best 5 opportunities\"\n"
+        "• \"Why were jobs flagged as suspicious?\"\n"
+        "• \"Which skills should I learn next?\"\n"
+        "• \"Show companies I already contacted\"\n"
+        "• \"Which applications have received replies?\"",
+        [{"label": "Discover Jobs", "to": "/discover"}, {"label": "Applications", "to": "/applications"}],
+    )

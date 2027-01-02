@@ -20,9 +20,13 @@ from app.models.entities import (
     JobResumeMatch,
     JobSourceEvidence,
     RecruitmentContact,
+    User,
+    UserJobMatch,
+    UserSavedJob,
     utcnow,
 )
 from app.models.schemas import JobDiscoverRequest, ManualJobCreate
+from app.services.auth_service import get_active_resume_for_user, get_current_user
 from app.services.care_ranking import evaluate_care_score
 from app.services.company_dna import normalize_company_key, refresh_company_profile, serialize_company_profile
 from app.services.discovery_progress import get_run_state, register_run, request_cancel
@@ -35,8 +39,8 @@ from app.utils import extract_skills, safe_json_dumps, safe_json_loads
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 
 
-def _serialize_jobs_batched(db: Session, jobs: list[Job]) -> list[dict[str, Any]]:
-    """Eliminates N+1 queries by batch-loading assessments, contacts, matches, applications, and source counts."""
+def _serialize_jobs_batched(db: Session, jobs: list[Job], *, user: Optional[User] = None) -> list[dict[str, Any]]:
+    """Eliminates N+1 queries and overlays strictly user-scoped matches, saved state, and application status."""
     if not jobs:
         return []
     ids = [j.id for j in jobs]
@@ -63,23 +67,54 @@ def _serialize_jobs_batched(db: Session, jobs: list[Job]) -> list[dict[str, Any]
     for c in contacts:
         contacts_by_job.setdefault(c.job_id, []).append(c)
 
+    # Strictly user-scoped match scores, saved IDs, and application statuses
+    user_match_map: dict[int, UserJobMatch] = {}
+    saved_set: set[int] = set()
     best_match_map: dict[int, float] = {}
-    for m in (
-        db.query(JobResumeMatch)
-        .filter(JobResumeMatch.job_id.in_(ids))
-        .order_by(JobResumeMatch.overall_score.desc())
-        .all()
-    ):
-        best_match_map.setdefault(m.job_id, m.overall_score)
-
     app_status_map: dict[int, str] = {}
-    for a in (
-        db.query(Application)
-        .filter(Application.job_id.in_(ids))
-        .order_by(Application.updated_at.desc())
-        .all()
-    ):
-        app_status_map.setdefault(a.job_id, a.status)
+
+    if user:
+        active_res = get_active_resume_for_user(db, user)
+        if active_res:
+            for ujm in (
+                db.query(UserJobMatch)
+                .filter(
+                    UserJobMatch.user_id == user.id,
+                    UserJobMatch.resume_id == active_res.id,
+                    UserJobMatch.job_id.in_(ids),
+                )
+                .all()
+            ):
+                user_match_map[ujm.job_id] = ujm
+                best_match_map[ujm.job_id] = ujm.overall_score
+        saved_set = {
+            r.job_id
+            for r in db.query(UserSavedJob.job_id)
+            .filter(UserSavedJob.user_id == user.id, UserSavedJob.job_id.in_(ids))
+            .all()
+        }
+        for a in (
+            db.query(Application)
+            .filter(Application.owner_user_id == user.id, Application.job_id.in_(ids))
+            .order_by(Application.updated_at.desc())
+            .all()
+        ):
+            app_status_map.setdefault(a.job_id, a.status)
+    else:
+        for m in (
+            db.query(JobResumeMatch)
+            .filter(JobResumeMatch.job_id.in_(ids))
+            .order_by(JobResumeMatch.overall_score.desc())
+            .all()
+        ):
+            best_match_map.setdefault(m.job_id, m.overall_score)
+        for a in (
+            db.query(Application)
+            .filter(Application.job_id.in_(ids))
+            .order_by(Application.updated_at.desc())
+            .all()
+        ):
+            app_status_map.setdefault(a.job_id, a.status)
 
     src_count_map = dict(
         db.query(JobSourceEvidence.job_id, func.count(JobSourceEvidence.id))
@@ -91,6 +126,7 @@ def _serialize_jobs_batched(db: Session, jobs: list[Job]) -> list[dict[str, Any]
     items: list[dict[str, Any]] = []
     for job in jobs:
         fa = fa_map.get(job.id)
+        ujm = user_match_map.get(job.id)
         verified_emails = 0
         best_email: Optional[str] = None
         for c in contacts_by_job.get(job.id, []):
@@ -114,6 +150,8 @@ def _serialize_jobs_batched(db: Session, jobs: list[Job]) -> list[dict[str, Any]
             "work_mode": job.work_mode,
             "location": job.location,
             "location_scope": job.location_scope,
+            "experience_level": job.experience_level,
+            "is_senior_role": bool(job.is_senior_role),
             "is_paid": job.is_paid,
             "salary_text": job.salary_text,
             "skills": safe_json_loads(job.skills_json, []),
@@ -133,6 +171,13 @@ def _serialize_jobs_batched(db: Session, jobs: list[Job]) -> list[dict[str, Any]
             "verified_email_count": verified_emails,
             "best_email": best_email,
             "best_match_score": best_match_map.get(job.id),
+            "match_score": ujm.overall_score if ujm else best_match_map.get(job.id),
+            "matching_skills": safe_json_loads(ujm.matching_skills_json, []) if ujm else [],
+            "missing_skills": safe_json_loads(ujm.missing_skills_json, []) if ujm else [],
+            "eligibility_concerns": safe_json_loads(ujm.eligibility_concerns_json, []) if ujm else [],
+            "match_explanation": ujm.explanation if ujm else None,
+            "is_relevant": bool(ujm.is_relevant) if ujm else False,
+            "is_saved": job.id in saved_set,
             "application_status": app_status_map.get(job.id),
             "cross_source_count": max(int(src_count_map.get(job.id, 1)), 1),
             "prompt_injection_flagged": job.prompt_injection_flagged,
@@ -154,11 +199,15 @@ def list_jobs(
     include_unknown_dates: bool = Query(default=True),
     source: str = Query(default="all"),
     active_only: bool = Query(default=False),
-    sort_by: str = Query(default="discovered_at"),
-    limit: int = Query(default=50, ge=1, le=200),
+    exclude_senior: bool = Query(default=False),
+    matched_only: bool = Query(default=False),
+    sort_by: str = Query(default="match_score"),
+    limit: int = Query(default=30, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    active_res = get_active_resume_for_user(db, current_user)
     query = db.query(Job).filter(Job.is_test_fixture.is_(False))
     if q.strip():
         like = f"%{q.strip()}%"
@@ -189,6 +238,8 @@ def list_jobs(
         query = query.filter(Job.source_name == source)
     if active_only:
         query = query.filter(Job.is_active.is_(True))
+    if exclude_senior:
+        query = query.filter(Job.is_senior_role.is_(False))
     if posted_within_days:
         cutoff = datetime.now(timezone.utc) - timedelta(days=int(posted_within_days))
         if include_unknown_dates:
@@ -205,8 +256,30 @@ def list_jobs(
         ).filter(FraudAssessment.classification.in_(allowed_classes))
         joined_fa = True
 
+    joined_ujm = False
+    if (matched_only or sort_by == "match_score") and active_res:
+        if matched_only:
+            query = query.join(
+                UserJobMatch,
+                (UserJobMatch.job_id == Job.id)
+                & (UserJobMatch.user_id == current_user.id)
+                & (UserJobMatch.resume_id == active_res.id),
+            ).filter(UserJobMatch.is_relevant.is_(True))
+        else:
+            query = query.outerjoin(
+                UserJobMatch,
+                (UserJobMatch.job_id == Job.id)
+                & (UserJobMatch.user_id == current_user.id)
+                & (UserJobMatch.resume_id == active_res.id),
+            )
+        joined_ujm = True
+    elif matched_only and not active_res:
+        return {"total": 0, "limit": limit, "offset": offset, "has_more": False, "items": []}
+
     total = query.count()
-    if sort_by == "care_score":
+    if sort_by == "match_score" and joined_ujm:
+        query = query.order_by(UserJobMatch.is_relevant.desc().nullslast(), UserJobMatch.overall_score.desc().nullslast(), Job.discovered_at.desc())
+    elif sort_by == "care_score":
         query = query.order_by(Job.care_score.desc().nullslast(), Job.discovered_at.desc())
     elif sort_by == "freshness":
         query = query.order_by(Job.posted_at.desc().nullslast(), Job.discovered_at.desc())
@@ -225,13 +298,24 @@ def list_jobs(
         "total": total,
         "limit": limit,
         "offset": offset,
-        "items": _serialize_jobs_batched(db, rows),
+        "has_more": (offset + len(rows)) < total,
+        "items": _serialize_jobs_batched(db, rows, user=current_user),
     }
 
 
 @router.get("/discovery-runs")
-def list_discovery_runs(limit: int = Query(default=20, ge=1, le=100), db: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    runs = db.query(DiscoveryRun).order_by(DiscoveryRun.started_at.desc()).limit(limit).all()
+def list_discovery_runs(
+    limit: int = Query(default=20, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict[str, Any]]:
+    runs = (
+        db.query(DiscoveryRun)
+        .filter(DiscoveryRun.owner_user_id == current_user.id)
+        .order_by(DiscoveryRun.started_at.desc())
+        .limit(limit)
+        .all()
+    )
     return [
         {
             "id": r.id,
@@ -252,11 +336,16 @@ def list_discovery_runs(limit: int = Query(default=20, ge=1, le=100), db: Sessio
 
 
 @router.post("/discover/start")
-async def start_discovery_background(req: JobDiscoverRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+async def start_discovery_background(
+    req: JobDiscoverRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     """Launch live discovery asynchronously so frontend can display progress & cancel."""
     all_names = list(get_all_connectors().keys())
     selected = [s for s in (req.sources or all_names) if s in all_names] or all_names
     run = DiscoveryRun(
+        owner_user_id=current_user.id,
         query=req.query,
         filters_json=safe_json_dumps({
             "location": req.location,
@@ -294,6 +383,7 @@ async def start_discovery_background(req: JobDiscoverRequest, db: Session = Depe
                 auto_verify=req.auto_verify,
                 progress_state=state,
                 existing_run_id=run.id,
+                owner_user_id=current_user.id,
             )
         except Exception as exc:
             state.status = "error"
@@ -306,13 +396,17 @@ async def start_discovery_background(req: JobDiscoverRequest, db: Session = Depe
 
 
 @router.get("/discovery-runs/{run_id}")
-def get_discovery_run_progress(run_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+def get_discovery_run_progress(
+    run_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    r = db.query(DiscoveryRun).filter(DiscoveryRun.id == run_id, DiscoveryRun.owner_user_id == current_user.id).first()
+    if not r:
+        raise HTTPException(status_code=404, detail="Discovery run not found.")
     live = get_run_state(run_id)
     if live:
         return live.to_dict()
-    r = db.query(DiscoveryRun).filter(DiscoveryRun.id == run_id).first()
-    if not r:
-        raise HTTPException(status_code=404, detail="Discovery run not found.")
     return {
         "run_id": r.id,
         "status": r.status,
@@ -326,13 +420,24 @@ def get_discovery_run_progress(run_id: int, db: Session = Depends(get_db)) -> di
 
 
 @router.post("/discovery-runs/{run_id}/cancel")
-def cancel_discovery_run(run_id: int) -> dict[str, Any]:
+def cancel_discovery_run(
+    run_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    r = db.query(DiscoveryRun).filter(DiscoveryRun.id == run_id, DiscoveryRun.owner_user_id == current_user.id).first()
+    if not r:
+        raise HTTPException(status_code=404, detail="Discovery run not found.")
     cancelled = request_cancel(run_id)
     return {"run_id": run_id, "cancel_requested": cancelled}
 
 
 @router.post("/discover")
-async def discover_jobs(req: JobDiscoverRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+async def discover_jobs(
+    req: JobDiscoverRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     return await run_discovery(
         db,
         query=req.query,
@@ -348,11 +453,16 @@ async def discover_jobs(req: JobDiscoverRequest, db: Session = Depends(get_db)) 
         career_urls=req.career_urls or None,
         max_per_source=req.max_per_source,
         auto_verify=req.auto_verify,
+        owner_user_id=current_user.id,
     )
 
 
 @router.post("/manual")
-def create_manual_job(req: ManualJobCreate, db: Session = Depends(get_db)) -> dict[str, Any]:
+def create_manual_job(
+    req: ManualJobCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     payload = DiscoveredJobPayload(
         source_name="manual_import",
         source_url=req.source_url,
@@ -372,15 +482,19 @@ def create_manual_job(req: ManualJobCreate, db: Session = Depends(get_db)) -> di
     )
     job, is_new = upsert_discovered_job(db, payload, auto_verify=True, perform_dns=True)
     db.commit()
-    return {"job": _serialize_jobs_batched(db, [job])[0], "is_new": is_new}
+    return {"job": _serialize_jobs_batched(db, [job], user=current_user)[0], "is_new": is_new}
 
 
 @router.get("/{job_id}")
-def get_job_detail(job_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+def get_job_detail(
+    job_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     job = db.query(Job).filter(Job.id == job_id).first()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
-    base = _serialize_jobs_batched(db, [job])[0]
+    base = _serialize_jobs_batched(db, [job], user=current_user)[0]
     fa = (
         db.query(FraudAssessment)
         .filter(FraudAssessment.job_id == job.id, FraudAssessment.is_latest.is_(True))
@@ -427,9 +541,19 @@ def get_job_detail(job_id: int, db: Session = Depends(get_db)) -> dict[str, Any]
                 else None
             ),
         })
-    matches = db.query(JobResumeMatch).filter(JobResumeMatch.job_id == job.id).order_by(JobResumeMatch.overall_score.desc()).all()
+    matches = (
+        db.query(UserJobMatch)
+        .filter(UserJobMatch.job_id == job.id, UserJobMatch.user_id == current_user.id)
+        .order_by(UserJobMatch.overall_score.desc())
+        .all()
+    )
     sources = db.query(JobSourceEvidence).filter(JobSourceEvidence.job_id == job.id).all()
-    apps = db.query(Application).filter(Application.job_id == job.id).order_by(Application.updated_at.desc()).all()
+    apps = (
+        db.query(Application)
+        .filter(Application.job_id == job.id, Application.owner_user_id == current_user.id)
+        .order_by(Application.updated_at.desc())
+        .all()
+    )
     comp_prof = db.query(CompanyProfile).filter(CompanyProfile.company_key == normalize_company_key(job.company)).first()
 
     return {
@@ -474,13 +598,15 @@ def get_job_detail(job_id: int, db: Session = Depends(get_db)) -> dict[str, Any]
             {
                 "id": m.id,
                 "resume_id": m.resume_id,
-                "resume_title": m.resume.title if m.resume else "",
-                "resume_category": m.resume.category if m.resume else "",
                 "overall_score": m.overall_score,
-                "semantic_score": m.semantic_score,
                 "skills_score": m.skills_score,
+                "role_domain_score": m.role_domain_score,
+                "experience_score": m.experience_score,
                 "education_score": m.education_score,
-                "eligibility_score": m.eligibility_score,
+                "location_mode_score": m.location_mode_score,
+                "salary_pref_score": m.salary_pref_score,
+                "freshness_score": m.freshness_score,
+                "semantic_score": m.semantic_score,
                 "scoring_engine": m.scoring_engine,
                 "matching_skills": safe_json_loads(m.matching_skills_json, []),
                 "missing_skills": safe_json_loads(m.missing_skills_json, []),
@@ -505,7 +631,7 @@ def get_job_detail(job_id: int, db: Session = Depends(get_db)) -> dict[str, Any]
 
 
 @router.post("/{job_id}/check-availability")
-async def recheck_job(job_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+async def recheck_job(job_id: int, _current_user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
     job = db.query(Job).filter(Job.id == job_id).first()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
@@ -513,7 +639,7 @@ async def recheck_job(job_id: int, db: Session = Depends(get_db)) -> dict[str, A
 
 
 @router.post("/{job_id}/verify")
-async def verify_job_now(job_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+async def verify_job_now(job_id: int, _current_user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
     job = db.query(Job).filter(Job.id == job_id).first()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
@@ -540,7 +666,7 @@ async def verify_job_now(job_id: int, db: Session = Depends(get_db)) -> dict[str
 
 
 @router.delete("/{job_id}")
-def delete_job(job_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+def delete_job(job_id: int, _current_user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
     job = db.query(Job).filter(Job.id == job_id).first()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")

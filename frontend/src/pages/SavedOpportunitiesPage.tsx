@@ -1,4 +1,4 @@
-﻿import React, { useEffect, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { Bookmark, Trash2 } from "lucide-react";
 import { api } from "../api/client";
@@ -31,9 +31,14 @@ export const SavedOpportunitiesPage: React.FC = () => {
 
   return (
     <div className="space-y-5">
-      <div>
-        <h1 className="font-display text-[20px] font-semibold tracking-tight">Saved Opportunities</h1>
-        <p className="text-sm text-[#68716E] dark:text-[#9A8F94]">Shortlisted roles saved locally for deep comparison and application preparation.</p>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h1 className="page-title">Saved Jobs</h1>
+          <p className="meta-text">Shortlisted roles saved strictly to your account for comparison and application preparation.</p>
+        </div>
+        {jobs.length >= 2 && (
+          <Link to="/compare" className="btn-secondary btn-sm">Compare Saved Jobs</Link>
+        )}
       </div>
       {jobs.length === 0 ? (
         <EmptyState

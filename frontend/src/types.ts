@@ -91,6 +91,8 @@ export interface JobListItem {
   work_mode: string;
   location: string;
   location_scope: string;
+  experience_level?: string;
+  is_senior_role?: boolean;
   is_paid: boolean | null;
   salary_text: string | null;
   skills: string[];
@@ -110,6 +112,13 @@ export interface JobListItem {
   verified_email_count: number;
   best_email: string | null;
   best_match_score: number | null;
+  match_score?: number | null;
+  matching_skills?: string[];
+  missing_skills?: string[];
+  eligibility_concerns?: string[];
+  match_explanation?: string | null;
+  is_relevant?: boolean;
+  is_saved?: boolean;
   application_status: string | null;
   cross_source_count: number;
   prompt_injection_flagged: boolean;
@@ -175,20 +184,31 @@ export interface ResumeItem {
   original_filename: string;
   file_extension: string;
   file_size_bytes: number;
+  version?: number;
   candidate_name: string | null;
   email: string | null;
   phone: string | null;
   location: string | null;
   linkedin_url: string | null;
   github_url: string | null;
+  portfolio_url?: string | null;
+  university?: string | null;
+  graduation_year?: string | null;
+  cgpa?: string | null;
   education: string[];
   skills: string[];
+  soft_skills?: string[];
   experience: string[];
+  internships?: string[];
   projects: string[];
   certifications: string[];
   achievements: string[];
+  research_papers?: string[];
+  languages?: string[];
   is_default: boolean;
+  is_active_selected?: boolean;
   created_at: string;
+  updated_at?: string | null;
 }
 
 export interface EmailDraft {
@@ -235,6 +255,7 @@ export interface ApplicationItem {
   recipient_email: string | null;
   application_channel: "email" | "portal";
   status: string;
+  is_dry_run?: boolean;
   approved_at: string | null;
   approved_by: string | null;
   sent_at: string | null;

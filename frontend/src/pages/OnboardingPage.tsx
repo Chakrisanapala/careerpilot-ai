@@ -1,193 +1,356 @@
-﻿import React, { useState } from "react";
-import { useNavigate } from "react-router-dom";
-import { ArrowLeft, ArrowRight, CheckCircle2, Compass, Upload } from "lucide-react";
+import React, { useRef, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
+import { ArrowLeft, ArrowRight, CheckCircle2, Compass, Loader2, Upload } from "lucide-react";
 import { api } from "../api/client";
+import { BrandLogo } from "../components/BrandLogo";
 import { ErrorBanner } from "../components/EmptyState";
+import { useAuth } from "../context/AuthContext";
 
 const DOMAIN_OPTIONS = [
-  "Data Analyst",
-  "AI Engineer",
-  "Machine Learning",
-  "Data Engineering",
-  "Python Development",
-  "Research",
-  "Software Development",
+  "Data & AI",
+  "Software Engineering",
+  "Web Development",
   "Cybersecurity",
   "Cloud & DevOps",
+  "Core Engineering",
   "Product & Design",
   "Finance & Accounting",
   "Marketing & Growth",
+  "Human Resources",
+  "Education & Research",
+  "Healthcare & Life Sciences",
 ];
 
 export const OnboardingPage: React.FC = () => {
+  const { user, refreshAuth } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const emailDeliveryNote = (location.state as { emailDeliveryNote?: string } | null)?.emailDeliveryNote || "";
+
   const [step, setStep] = useState(1);
   const [error, setError] = useState("");
-  const [saving, setSaving] = useState(false);
+  const [busy, setBusy] = useState(false);
 
-  const [name, setName] = useState("");
+  // Step 1: Resume upload + editable preview
+  const [stagedFile, setStagedFile] = useState<File | null>(null);
+  const [parsedName, setParsedName] = useState(user?.full_name || "");
+  const [parsedSkills, setParsedSkills] = useState("");
   const [education, setEducation] = useState("");
   const [university, setUniversity] = useState("");
   const [gradYear, setGradYear] = useState("");
+  const [uploadedResumeId, setUploadedResumeId] = useState<number | null>(null);
+
+  // Step 2: Career Preferences
+  const [preferredRoles, setPreferredRoles] = useState("");
   const [domains, setDomains] = useState<string[]>([]);
-  const [location, setLocation] = useState("India");
-  const [workPrefs, setWorkPrefs] = useState<string[]>(["remote", "hybrid", "onsite"]);
-  const [availability, setAvailability] = useState("Immediate");
+  const [jobTypes, setJobTypes] = useState<string[]>(["internship", "fresher"]);
+  const [expLevel, setExpLevel] = useState("student_fresher");
+  const [locations, setLocations] = useState("India");
+  const [workModes, setWorkModes] = useState<string[]>(["remote", "hybrid", "onsite"]);
   const [minStipend, setMinStipend] = useState("");
-  const [file, setFile] = useState<File | null>(null);
-  const [uploadedName, setUploadedName] = useState("");
+  const [availability, setAvailability] = useState("Immediate");
+  const [relocate, setRelocate] = useState(true);
 
-  const toggleDomain = (d: string) => setDomains((prev) => prev.includes(d) ? prev.filter((x) => x !== d) : [...prev, d]);
-  const toggleWork = (w: string) => setWorkPrefs((prev) => prev.includes(w) ? prev.filter((x) => x !== w) : [...prev, w]);
+  // Step 3: Real discovery progress
+  const [stageLog, setStageLog] = useState<string[]>([]);
+  const [discoveryDone, setDiscoveryDone] = useState(false);
 
-  const handleUpload = async () => {
+  const toggle = (list: string[], setList: (v: string[]) => void, item: string) =>
+    setList(list.includes(item) ? list.filter((x) => x !== item) : [...list, item]);
+
+  const handleFilePick = async (file: File | null) => {
+    if (fileRef.current) fileRef.current.value = "";
     if (!file) return;
     setError("");
+    setBusy(true);
     try {
       const fd = new FormData();
       fd.append("file", file);
-      fd.append("category", domains[0] || "General");
-      fd.append("is_default", "true");
-      const res = await api.uploadResume(fd);
-      setUploadedName(res.original_filename);
-      if (res.candidate_name && !name) setName(res.candidate_name);
-    } catch (e: unknown) {
-      setError((e as Error).message);
-    }
-  };
-
-  const applySampleTemplate = () => {
-    setName("Sanapala Chakradhar");
-    setEducation("B.Tech Artificial Intelligence and Data Science");
-    setUniversity("Amrita Vishwa Vidyapeetham, Nagercoil");
-    setGradYear("2028");
-    setDomains(["Data Analyst", "AI Engineer", "Machine Learning", "Data Engineering", "Python Development", "Research", "Software Development"]);
-    setLocation("India");
-    setWorkPrefs(["remote", "hybrid", "onsite"]);
-    setAvailability("Immediate");
-  };
-
-  const finish = async () => {
-    setSaving(true);
-    setError("");
-    try {
-      await api.saveProfile({
-        onboarding_completed: true,
-        name,
-        education,
-        university,
-        graduation_year: gradYear,
-        primary_interest: domains[0] || "",
-        secondary_interest: domains[1] || "",
-        additional_interests: domains.slice(2),
-        location,
-        work_preferences: workPrefs,
-        availability,
-        experience_level: "student_fresher",
-        min_stipend_inr: minStipend ? Number(minStipend) : null,
-      });
-      navigate("/overview");
+      const pv = await api.previewParseResume(fd);
+      const p = pv.parsed || {};
+      setStagedFile(file);
+      if (p.candidate_name && !parsedName) setParsedName(String(p.candidate_name));
+      setParsedSkills(((p.skills as string[]) || []).join(", "));
+      if (p.university) setUniversity(String(p.university));
+      if (p.graduation_year) setGradYear(String(p.graduation_year));
+      if (Array.isArray(p.education) && p.education[0]) setEducation(String(p.education[0]));
     } catch (e: unknown) {
       setError((e as Error).message);
     } finally {
-      setSaving(false);
+      setBusy(false);
+    }
+  };
+
+  const saveResumeIfStaged = async (): Promise<boolean> => {
+    if (!stagedFile || uploadedResumeId) return true;
+    setBusy(true);
+    setError("");
+    try {
+      const fd = new FormData();
+      fd.append("file", stagedFile);
+      fd.append("category", domains[0] || "General");
+      fd.append("set_active", "true");
+      fd.append(
+        "manual_overrides_json",
+        JSON.stringify({
+          candidate_name: parsedName.trim() || user?.full_name || null,
+          university: university.trim() || null,
+          graduation_year: gradYear.trim() || null,
+          skills: parsedSkills.split(",").map((x) => x.trim()).filter(Boolean),
+        })
+      );
+      const saved = await api.uploadResume(fd);
+      setUploadedResumeId(saved.id);
+      return true;
+    } catch (e: unknown) {
+      setError((e as Error).message);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const startDiscoveryStep = async () => {
+    setStep(3);
+    setBusy(true);
+    setError("");
+    setStageLog([]);
+    setDiscoveryDone(false);
+
+    const log = (msg: string) => setStageLog((prev) => [...prev, msg]);
+    try {
+      log("Saving your career preferences...");
+      await api.authUpdateProfile({
+        display_name: user?.full_name || parsedName,
+        education,
+        university,
+        graduation_year: gradYear,
+        experience_level: expLevel,
+        preferred_roles: preferredRoles.split(",").map((s) => s.trim()).filter(Boolean),
+        preferred_domains: domains,
+        preferred_job_types: jobTypes,
+        preferred_locations: locations.split(",").map((s) => s.trim()).filter(Boolean),
+        preferred_work_modes: workModes,
+        min_stipend_inr: minStipend ? Number(minStipend) : null,
+        availability,
+        willing_to_relocate: relocate,
+        onboarding_completed: true,
+        onboarding_step: 3,
+      });
+
+      const qText = preferredRoles.split(",")[0]?.trim() || domains[0] || "intern fresher";
+      const locText = locations.split(",")[0]?.trim() || "India";
+      log(`Searching connected sources for "${qText}" in ${locText}...`);
+      const disc = await api.discoverJobs({
+        query: qText,
+        location: locText,
+        posted_within_days: 30,
+        max_per_source: 20,
+      });
+      log(`Discovered ${disc.jobs_found} listing(s); added ${disc.jobs_added} new (${disc.duplicates_skipped} duplicates removed).`);
+      log("Personalized matches and verification checks updated.");
+      await refreshAuth();
+      setDiscoveryDone(true);
+    } catch (e: unknown) {
+      setError((e as Error).message);
+      setDiscoveryDone(true);
+    } finally {
+      setBusy(false);
     }
   };
 
   return (
-    <div className="max-w-2xl mx-auto py-8 px-4 space-y-6">
-      <div className="flex items-center justify-between">
-        <div>
-          <p className="text-xs font-semibold uppercase tracking-wider text-[#B84468] dark:text-[#E28AA5]">Step {step} of 7</p>
-          <h1 className="font-display text-[20px] font-semibold tracking-tight mt-0.5">Personalize CareerPilot AI</h1>
+    <div className="min-h-screen py-10 px-4" style={{ backgroundColor: "var(--bg-main)" }}>
+      <div className="max-w-2xl mx-auto space-y-5">
+        <div className="flex items-center justify-between">
+          <BrandLogo size={28} />
+          <span className="meta-text font-medium">Step {step} of 3</span>
         </div>
-        <button onClick={applySampleTemplate} className="btn-secondary text-xs py-1.5">
-          Load student profile template
-        </button>
-      </div>
 
-      <div className="h-1.5 rounded-full bg-[#EDE4E7] dark:bg-[#2B1E23] overflow-hidden">
-        <div className="h-full bg-[#B84468] transition-all duration-300" style={{ width: `${(step / 7) * 100}%` }} />
-      </div>
+        <div className="h-1.5 rounded-full overflow-hidden" style={{ backgroundColor: "var(--border-color)" }}>
+          <div className="h-full transition-all duration-300" style={{ width: `${(step / 3) * 100}%`, backgroundColor: "var(--pink-accent)" }} />
+        </div>
 
-      {error && <ErrorBanner message={error} onDismiss={() => setError("")} />}
-
-      <div className="card p-6 space-y-4">
-        {step === 1 && (
-          <div className="space-y-3">
-            <h2 className="font-display text-lg font-semibold">1. Upload your resume (optional now)</h2>
-            <p className="text-xs text-[#68716E]">PDF or DOCX files are parsed locally to extract skills, projects, and education.</p>
-            <input type="file" accept=".pdf,.docx" onChange={(e) => setFile(e.target.files?.[0] || null)} className="input-field py-2" />
-            <button type="button" onClick={handleUpload} disabled={!file} className="btn-secondary text-xs"><Upload className="w-3.5 h-3.5" /> Parse resume</button>
-            {uploadedName && <p className="text-xs text-[#079669] inline-flex items-center gap-1"><CheckCircle2 className="w-3.5 h-3.5" /> Parsed {uploadedName}</p>}
+        {emailDeliveryNote && (
+          <div className="rounded-[10px] px-3.5 py-2 text-[12px]" style={{ backgroundColor: "var(--status-warn-bg)", color: "var(--status-warn-text)" }}>
+            {emailDeliveryNote}
           </div>
         )}
-        {step === 2 && (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <h2 className="font-display text-lg font-semibold sm:col-span-2">2. Review profile details</h2>
-            <div><label className="label-text">Full name</label><input className="input-field" value={name} onChange={(e) => setName(e.target.value)} placeholder="Your name" /></div>
-            <div><label className="label-text">Graduation year</label><input className="input-field" value={gradYear} onChange={(e) => setGradYear(e.target.value)} placeholder="e.g. 2028" /></div>
-            <div className="sm:col-span-2"><label className="label-text">Education / Degree</label><input className="input-field" value={education} onChange={(e) => setEducation(e.target.value)} placeholder="e.g. B.Tech AI & Data Science" /></div>
-            <div className="sm:col-span-2"><label className="label-text">University / College</label><input className="input-field" value={university} onChange={(e) => setUniversity(e.target.value)} /></div>
-          </div>
-        )}
-        {step === 3 && (
-          <div className="space-y-3">
-            <h2 className="font-display text-lg font-semibold">3. Preferred domains & roles</h2>
-            <div className="flex flex-wrap gap-2">
-              {DOMAIN_OPTIONS.map((d) => (
-                <button key={d} type="button" onClick={() => toggleDomain(d)} className={`rounded-full border px-3 py-1 text-xs font-medium ${domains.includes(d) ? "border-[#B84468] bg-[#B84468] text-white" : "border-[#EDE4E7] dark:border-[#322A2E] text-[#68716E]"}`}>
-                  {d}
+
+        {error && <ErrorBanner message={error} onDismiss={() => setError("")} />}
+
+        <div className="card p-6 space-y-4">
+          {step === 1 && (
+            <div className="space-y-4">
+              <div>
+                <h1 className="page-title">1. Upload your resume</h1>
+                <p className="meta-text mt-1">PDF or DOCX files are parsed locally. Review and fix extracted details before continuing.</p>
+              </div>
+              <input ref={fileRef} type="file" accept=".pdf,.docx" className="hidden" onChange={(e) => handleFilePick(e.target.files?.[0] || null)} />
+              <div
+                onClick={() => fileRef.current?.click()}
+                className="border-2 border-dashed rounded-[12px] p-6 text-center cursor-pointer transition-colors hover:bg-[var(--pink-hover)]"
+                style={{ borderColor: "var(--border-color)" }}
+              >
+                <Upload className="w-6 h-6 mx-auto mb-1.5" style={{ color: "var(--pink-accent)" }} />
+                <p className="text-[13px] font-medium">
+                  {stagedFile ? `Selected: ${stagedFile.name} (click to change)` : "Click to upload PDF or DOCX"}
+                </p>
+              </div>
+
+              {stagedFile && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  <div>
+                    <label className="label-text">Extracted Name (editable)</label>
+                    <input className="input-field" value={parsedName} onChange={(e) => setParsedName(e.target.value)} />
+                  </div>
+                  <div>
+                    <label className="label-text">Graduation Year</label>
+                    <input className="input-field" value={gradYear} onChange={(e) => setGradYear(e.target.value)} placeholder="e.g. 2028" />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="label-text">University</label>
+                    <input className="input-field" value={university} onChange={(e) => setUniversity(e.target.value)} />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="label-text">Extracted Skills (comma-separated)</label>
+                    <input className="input-field" value={parsedSkills} onChange={(e) => setParsedSkills(e.target.value)} />
+                  </div>
+                </div>
+              )}
+
+              <div className="flex justify-between pt-3 divider-b" style={{ borderBottom: "none", borderTop: "1px solid var(--divider-color)" }}>
+                <button type="button" onClick={() => setStep(2)} className="btn-ghost btn-sm">Skip for now</button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={async () => {
+                    if (await saveResumeIfStaged()) setStep(2);
+                  }}
+                  className="btn-primary"
+                >
+                  {busy ? "Saving..." : "Continue"} <ArrowRight className="w-4 h-4" />
                 </button>
-              ))}
+              </div>
             </div>
-          </div>
-        )}
-        {step === 4 && (
-          <div className="space-y-3">
-            <h2 className="font-display text-lg font-semibold">4. Location & work preferences</h2>
-            <div><label className="label-text">Preferred location / country</label><input className="input-field" value={location} onChange={(e) => setLocation(e.target.value)} /></div>
-            <div className="flex gap-2">
-              {["remote", "hybrid", "onsite"].map((w) => (
-                <button key={w} type="button" onClick={() => toggleWork(w)} className={`rounded-full border px-3 py-1 text-xs capitalize ${workPrefs.includes(w) ? "border-[#B84468] bg-[#F9E4EA] text-[#B84468] dark:bg-[#2B1E23]" : "border-[#EDE4E7] dark:border-[#322A2E] text-[#68716E]"}`}>
-                  {w}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-        {step === 5 && (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <h2 className="font-display text-lg font-semibold sm:col-span-2">5. Compensation & availability</h2>
-            <div><label className="label-text">Minimum stipend (INR/month, optional)</label><input type="number" className="input-field" value={minStipend} onChange={(e) => setMinStipend(e.target.value)} placeholder="e.g. 15000" /></div>
-            <div><label className="label-text">Availability</label><input className="input-field" value={availability} onChange={(e) => setAvailability(e.target.value)} placeholder="Immediate" /></div>
-          </div>
-        )}
-        {step === 6 && (
-          <div className="space-y-2">
-            <h2 className="font-display text-lg font-semibold">6. Gmail OAuth (optional)</h2>
-            <p className="text-sm text-[#68716E]">You can connect Gmail later from <strong>Integrations</strong>. Initial permission is limited strictly to <code className="font-mono text-xs">gmail.send</code>, and no email is ever sent without your approval.</p>
-          </div>
-        )}
-        {step === 7 && (
-          <div className="space-y-2">
-            <h2 className="font-display text-lg font-semibold flex items-center gap-2"><Compass className="w-5 h-5 text-[#B84468]" /> 7. Ready to launch Discovery</h2>
-            <p className="text-sm text-[#68716E]">Your editable profile is saved locally in SQLite and can be updated anytime in <strong>My Profile</strong>.</p>
-          </div>
-        )}
+          )}
 
-        <div className="flex justify-between pt-4 border-t border-[#EDE4E7] dark:border-[#322A2E]">
-          <button onClick={() => setStep((s) => Math.max(1, s - 1))} disabled={step === 1} className="btn-secondary text-xs">
-            <ArrowLeft className="w-3.5 h-3.5" /> Back
-          </button>
-          {step < 7 ? (
-            <button onClick={() => setStep((s) => s + 1)} className="btn-primary text-xs">
-              Next <ArrowRight className="w-3.5 h-3.5" />
-            </button>
-          ) : (
-            <button onClick={finish} disabled={saving} className="btn-primary text-xs">
-              {saving ? "Saving..." : "Save & Open Overview"}
-            </button>
+          {step === 2 && (
+            <div className="space-y-4">
+              <div>
+                <h1 className="page-title">2. Career preferences</h1>
+                <p className="meta-text mt-1">Used to personalize rankings, filter out irrelevant senior roles, and tailor discovery.</p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="sm:col-span-2">
+                  <label className="label-text">Preferred job roles (comma-separated)</label>
+                  <input className="input-field" value={preferredRoles} onChange={(e) => setPreferredRoles(e.target.value)} placeholder="e.g. Data Analyst, Python Developer" />
+                </div>
+                <div>
+                  <label className="label-text">Experience level</label>
+                  <select className="input-field" value={expLevel} onChange={(e) => setExpLevel(e.target.value)}>
+                    <option value="student_fresher">Student / Fresher</option>
+                    <option value="experienced">Experienced</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="label-text">Preferred locations (comma-separated)</label>
+                  <input className="input-field" value={locations} onChange={(e) => setLocations(e.target.value)} placeholder="India, Bengaluru, Remote" />
+                </div>
+                <div>
+                  <label className="label-text">Minimum stipend (INR/mo, optional)</label>
+                  <input type="number" className="input-field" value={minStipend} onChange={(e) => setMinStipend(e.target.value)} />
+                </div>
+                <div>
+                  <label className="label-text">Availability</label>
+                  <input className="input-field" value={availability} onChange={(e) => setAvailability(e.target.value)} />
+                </div>
+              </div>
+
+              <div>
+                <p className="label-text">Domains</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {DOMAIN_OPTIONS.map((d) => {
+                    const active = domains.includes(d);
+                    return (
+                      <button
+                        key={d}
+                        type="button"
+                        onClick={() => toggle(domains, setDomains, d)}
+                        className="rounded-full px-3 py-1 text-[12px] border transition-colors"
+                        style={{
+                          backgroundColor: active ? "var(--pink-active)" : "var(--bg-card)",
+                          borderColor: active ? "var(--pink-border-active)" : "var(--border-color)",
+                          color: active ? "var(--pink-accent)" : "var(--text-secondary)",
+                        }}
+                      >
+                        {d}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-4 text-[12.5px]">
+                <div className="flex items-center gap-2">
+                  <span className="meta-text">Type:</span>
+                  {["internship", "fresher", "full_time"].map((t) => (
+                    <label key={t} className="inline-flex items-center gap-1 capitalize">
+                      <input type="checkbox" checked={jobTypes.includes(t)} onChange={() => toggle(jobTypes, setJobTypes, t)} />
+                      {t.replace("_", " ")}
+                    </label>
+                  ))}
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="meta-text">Mode:</span>
+                  {["remote", "hybrid", "onsite"].map((m) => (
+                    <label key={m} className="inline-flex items-center gap-1 capitalize">
+                      <input type="checkbox" checked={workModes.includes(m)} onChange={() => toggle(workModes, setWorkModes, m)} />
+                      {m}
+                    </label>
+                  ))}
+                </div>
+              </div>
+
+              <label className="inline-flex items-center gap-2 text-[12.5px]" style={{ color: "var(--text-secondary)" }}>
+                <input type="checkbox" checked={relocate} onChange={(e) => setRelocate(e.target.checked)} />
+                Willing to relocate within preferred country
+              </label>
+
+              <div className="flex justify-between pt-3" style={{ borderTop: "1px solid var(--divider-color)" }}>
+                <button type="button" onClick={() => setStep(1)} className="btn-secondary">
+                  <ArrowLeft className="w-4 h-4" /> Back
+                </button>
+                <button type="button" onClick={startDiscoveryStep} className="btn-primary">
+                  <Compass className="w-4 h-4" /> Find Opportunities
+                </button>
+              </div>
+            </div>
+          )}
+
+          {step === 3 && (
+            <div className="space-y-4">
+              <div className="flex items-center gap-2.5">
+                {busy ? <Loader2 className="w-5 h-5 animate-spin" style={{ color: "var(--pink-accent)" }} /> : <CheckCircle2 className="w-5 h-5" style={{ color: "var(--status-verified-text)" }} />}
+                <h1 className="page-title">{busy ? "Setting up your workspace..." : "Workspace ready"}</h1>
+              </div>
+              <div className="rounded-[10px] p-4 space-y-2 text-[12.5px]" style={{ backgroundColor: "var(--bg-main)" }}>
+                {stageLog.map((ln, idx) => (
+                  <p key={idx} className="flex items-start gap-2" style={{ color: "var(--text-secondary)" }}>
+                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" style={{ color: "var(--status-verified-text)" }} />
+                    <span>{ln}</span>
+                  </p>
+                ))}
+              </div>
+              {discoveryDone && (
+                <div className="flex justify-end">
+                  <button type="button" onClick={() => navigate("/overview", { replace: true })} className="btn-primary">
+                    Open Dashboard <ArrowRight className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+            </div>
           )}
         </div>
       </div>

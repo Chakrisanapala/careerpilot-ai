@@ -34,8 +34,28 @@ class Settings(BaseSettings):
     data_dir: str = str(PROJECT_ROOT / "data")
     max_resume_upload_mb: int = Field(default=10, ge=1, le=50)
 
-    # Security
+    # Security & Authentication
     token_encryption_key: str = ""
+    session_cookie_name: str = "cp_session"
+    csrf_cookie_name: str = "cp_csrf"
+    cookie_secure: bool = False  # Set true in HTTPS production
+    session_ttl_hours: int = Field(default=24, ge=1, le=720)
+    remember_me_ttl_days: int = Field(default=30, ge=1, le=90)
+    auth_rate_limit_max_attempts: int = Field(default=12, ge=3, le=100)
+    auth_rate_limit_window_seconds: int = Field(default=300, ge=30, le=3600)
+
+    # Transactional Email (Verification / Password Reset — separate from Gmail application OAuth)
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    smtp_use_tls: bool = True
+
+    # Google Sign-In (optional — separate from Gmail application sending OAuth)
+    google_login_client_id: str = ""
+    google_login_client_secret: str = ""
+    google_login_redirect_uri: str = "http://localhost:8000/api/v1/auth/google/callback"
 
     # Discovery APIs
     adzuna_app_id: str = ""
@@ -158,6 +178,14 @@ class Settings(BaseSettings):
     @property
     def gmail_oauth_configured(self) -> bool:
         return bool(self.google_client_id and self.google_client_secret)
+
+    @property
+    def smtp_configured(self) -> bool:
+        return bool(self.smtp_host and self.smtp_from)
+
+    @property
+    def google_login_configured(self) -> bool:
+        return bool(self.google_login_client_id and self.google_login_client_secret)
 
 
 @lru_cache

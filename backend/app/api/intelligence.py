@@ -15,7 +15,9 @@ from app.models.entities import (
     InterviewPrep,
     Job,
     Resume,
+    User,
 )
+from app.services.auth_service import get_current_user
 from app.services.care_ranking import evaluate_care_score, suggest_care_weights_from_outcomes
 from app.services.company_dna import rebuild_all_company_profiles, serialize_company_profile
 from app.services.ghost_detector import evaluate_ghost_job
@@ -46,7 +48,7 @@ class PipelineRunRequest(BaseModel):
 
 
 @router.get("/companies")
-def list_company_dna(q: str = Query(default=""), db: Session = Depends(get_db)) -> dict[str, Any]:
+def list_company_dna(q: str = Query(default=""), _current_user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
     query = db.query(CompanyProfile)
     if q.strip():
         query = query.filter(CompanyProfile.display_name.ilike(f"%{q.strip()}%"))
@@ -61,7 +63,7 @@ def rebuild_company_dna(db: Session = Depends(get_db)) -> dict[str, Any]:
 
 
 @router.get("/ghost-jobs")
-def list_ghost_risk_jobs(db: Session = Depends(get_db)) -> dict[str, Any]:
+def list_ghost_risk_jobs(_current_user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
     rows = (
         db.query(Job)
         .filter(Job.is_test_fixture.is_(False))
@@ -111,14 +113,16 @@ async def scan_hidden(req: HiddenScanRequest = HiddenScanRequest(), db: Session 
 def get_skill_gaps(
     resume_id: Optional[int] = Query(default=None),
     domain: str = Query(default=""),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    return compute_skill_gap_intelligence(db, resume_id=resume_id, domain=domain)
+    return compute_skill_gap_intelligence(db, resume_id=resume_id, domain=domain, user=current_user)
 
 
 @router.get("/care/rankings")
 def get_care_rankings(
     limit: int = Query(default=30, ge=1, le=100),
+    _current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     jobs = (
@@ -163,30 +167,41 @@ def care_feedback_summary(db: Session = Depends(get_db)) -> dict[str, Any]:
 
 
 @router.get("/interview-prep")
-def list_interview_preps(job_id: Optional[int] = Query(default=None), db: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    q = db.query(InterviewPrep)
+def list_interview_preps(
+    job_id: Optional[int] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict[str, Any]]:
+    q = db.query(InterviewPrep).filter(InterviewPrep.owner_user_id == current_user.id)
     if job_id is not None:
         q = q.filter(InterviewPrep.job_id == job_id)
     return [serialize_interview_prep(p) for p in q.order_by(InterviewPrep.created_at.desc()).limit(50).all()]
 
 
 @router.post("/interview-prep/generate")
-async def create_interview_prep(req: InterviewPrepRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+async def create_interview_prep(
+    req: InterviewPrepRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     job = db.query(Job).filter(Job.id == req.job_id).first()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
-    resume = db.query(Resume).filter(Resume.id == req.resume_id).first()
+    resume = db.query(Resume).filter(Resume.id == req.resume_id, Resume.owner_user_id == current_user.id).first()
     if not resume:
         raise HTTPException(status_code=404, detail="Resume not found.")
     prep = await generate_interview_prep(db, job=job, resume=resume)
+    prep.owner_user_id = current_user.id
+    db.commit()
+    db.refresh(prep)
     return serialize_interview_prep(prep)
 
 
 @router.get("/smart-inbox")
-def list_inbox_messages(db: Session = Depends(get_db)) -> dict[str, Any]:
+def list_inbox_messages(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
     rows = (
         db.query(InboxMessage)
-        .filter(InboxMessage.is_test_fixture.is_(False))
+        .filter(InboxMessage.is_test_fixture.is_(False), InboxMessage.owner_user_id == current_user.id)
         .order_by(InboxMessage.received_at.desc())
         .limit(100)
         .all()
@@ -211,8 +226,8 @@ def list_inbox_messages(db: Session = Depends(get_db)) -> dict[str, Any]:
 
 
 @router.post("/smart-inbox/sync")
-def sync_inbox(db: Session = Depends(get_db)) -> dict[str, Any]:
-    return sync_smart_inbox_live(db)
+def sync_inbox(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    return sync_smart_inbox_live(db, owner_user_id=current_user.id)
 
 
 @router.post("/pipeline/{job_id}")
@@ -238,7 +253,7 @@ def get_safety_gate(job_id: int, recipient_email: Optional[str] = Query(default=
 
 
 @router.get("/agent-traces")
-def list_agent_traces(limit: int = Query(default=60, ge=1, le=200), db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+def list_agent_traces(limit: int = Query(default=60, ge=1, le=200), _current_user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> list[dict[str, Any]]:
     rows = db.query(AgentTrace).order_by(AgentTrace.created_at.desc()).limit(limit).all()
     return [
         {
